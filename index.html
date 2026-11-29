@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>AI Diet Tracker</title>
+
+    <!-- React & ReactDOM -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js" crossorigin></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js" crossorigin></script>
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Lucide Icons -->
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <!-- jsPDF Library for PDF Export -->
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/jspdf/2.5.1/jspdf.umd.min.js"></script>
+
+    <!-- Custom Styles -->
+    <link rel="stylesheet" href="src/styles/main.css" />
+</head>
+
+<body class="text-slate-800 antialiased selection:bg-emerald-500 selection:text-white">
+    <div id="root"></div>
+
+    <!-- Constants -->
+    <script src="src/constants/dietConstants.js"></script>
+
+    <!-- Services -->
+    <script src="src/services/storageService.js"></script>
+    <script src="src/services/dietPlanService.js"></script>
+    <script src="src/services/coachService.js"></script>
+
+    <!-- Utilities -->
+    <script src="src/utils/groceryUtils.js"></script>
+    <script src="src/utils/pdfExport.js"></script>
+
+    <!-- Common Components -->
+    <script src="src/components/common/Icon.js"></script>
+    <script src="src/components/common/Header.js"></script>
+    <script src="src/components/common/StatusBanner.js"></script>
+    <script src="src/components/common/ApiKeyModal.js"></script>
+
+    <!-- Feature Views -->
+    <script src="src/components/generator/DietGeneratorForm.js"></script>
+    <script src="src/components/plan/DietPlanView.js"></script>
+    <script src="src/components/chat/CoachChatView.js"></script>
+    <script src="src/components/grocery/GroceryListView.js"></script>
+    <script src="src/components/history/PlanHistoryView.js"></script>
+
+    <!-- Application Root & Entry Point -->
+    <script src="src/App.js"></script>
+    <script src="src/main.js"></script>
+</body>
+
+</html>

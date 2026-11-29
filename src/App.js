@@ -1,0 +1,302 @@
+(function (global) {
+    const React = global.React;
+    const { useState, useEffect, useRef } = React;
+    const e = React.createElement;
+
+    const DietTracker = (global.DietTracker = global.DietTracker || {});
+    const { DEFAULT_FORM_DATA, DEFAULT_INITIAL_PROFILE, INITIAL_CHAT_MESSAGE } = DietTracker.constants;
+    const { storage, dietPlan, coach } = DietTracker.services;
+    const { grocery, pdf } = DietTracker.utils;
+    const {
+        Header,
+        StatusBanner,
+        ApiKeyModal,
+        DietGeneratorForm,
+        DietPlanView,
+        CoachChatView,
+        GroceryListView,
+        PlanHistoryView
+    } = DietTracker.components;
+
+    function App() {
+        const [activeTab, setActiveTab] = useState("generator");
+
+        // API Key & Key Modal State
+        const [apiKey, setApiKey] = useState(() => storage.getApiKey());
+        const [showKeyModal, setShowKeyModal] = useState(false);
+        const [tempApiKey, setTempApiKey] = useState("");
+
+        // Fluid Form Input State
+        const [formData, setFormData] = useState(DEFAULT_FORM_DATA);
+        const [customDietNote, setCustomDietNote] = useState("");
+
+        // Application Data State
+        const [currentPlan, setCurrentPlan] = useState(null);
+        const [savedPlans, setSavedPlans] = useState([]);
+        const [isGenerating, setIsGenerating] = useState(false);
+        const [statusNotice, setStatusNotice] = useState("");
+
+        // Chatbot State
+        const [chatMessages, setChatMessages] = useState([INITIAL_CHAT_MESSAGE]);
+        const [chatInput, setChatInput] = useState("");
+        const [isChatThinking, setIsChatThinking] = useState(false);
+
+        // Grocery Checklist Checked Items State
+        const [groceryChecked, setGroceryChecked] = useState({});
+        const chatEndRef = useRef(null);
+        const noticeTimeoutRef = useRef(null);
+
+        const showTemporaryNotice = (message) => {
+            if (noticeTimeoutRef.current) {
+                clearTimeout(noticeTimeoutRef.current);
+            }
+            setStatusNotice(message);
+            noticeTimeoutRef.current = setTimeout(() => setStatusNotice(""), 3000);
+        };
+
+        useEffect(() => {
+            try {
+                const parsed = storage.getSavedPlans();
+                if (parsed) {
+                    setSavedPlans(parsed);
+                    if (parsed.length > 0) setCurrentPlan(parsed[0]);
+                } else {
+                    const initialPlan = dietPlan.generateFallbackPlan(DEFAULT_INITIAL_PROFILE);
+                    setCurrentPlan(initialPlan);
+                    setSavedPlans([initialPlan]);
+                    storage.savePlans([initialPlan]);
+                }
+            } catch (err) {
+                console.error("Failed to parse local history:", err);
+            }
+        }, []);
+
+        useEffect(() => {
+            chatEndRef.current?.scrollIntoView({ behavior: "smooth" });
+        }, [chatMessages, isChatThinking]);
+
+        const applyNewPlan = (newPlan) => {
+            setCurrentPlan(newPlan);
+            setGroceryChecked({});
+            const updatedHistory = [newPlan, ...savedPlans];
+            setSavedPlans(updatedHistory);
+            storage.savePlans(updatedHistory);
+            setIsGenerating(false);
+            setActiveTab("plan");
+        };
+
+        const handleOpenKeyModal = () => {
+            setTempApiKey(apiKey);
+            setShowKeyModal(true);
+        };
+
+        const handleSaveApiKey = (event) => {
+            event.preventDefault();
+            const trimmed = tempApiKey.trim();
+            setApiKey(trimmed);
+            storage.saveApiKey(trimmed);
+            setShowKeyModal(false);
+            showTemporaryNotice(trimmed ? "Custom Gemini API Key saved!" : "Using built-in/fallback generator mode.");
+        };
+
+        const handleInputChange = (field, value) => {
+            setFormData((prev) => ({ ...prev, [field]: value }));
+        };
+
+        const handleGeneratePlan = async (event) => {
+            event.preventDefault();
+            setIsGenerating(true);
+            setStatusNotice("");
+
+            const finalDietaryString = customDietNote.trim()
+                ? `${formData.dietaryRestriction}, ${customDietNote.trim()}`
+                : formData.dietaryRestriction;
+
+            const profileData = {
+                age: Number(formData.age) || 25,
+                weight: Number(formData.weight) || 70,
+                height: Number(formData.height) || 175,
+                goal: formData.goal,
+                activity: formData.activity,
+                dietaryRestrictions: finalDietaryString
+            };
+
+            if (apiKey) {
+                try {
+                    const formattedPlan = await dietPlan.generatePlanWithGemini(profileData, apiKey);
+                    if (formattedPlan) {
+                        applyNewPlan(formattedPlan);
+                        return;
+                    }
+                } catch (err) {
+                    console.warn("Gemini API call failed. Falling back to local engine:", err);
+                    setStatusNotice("Note: Gemini API call failed. Used local AI engine fallback.");
+                }
+            }
+
+            setTimeout(() => {
+                const fallbackPlan = dietPlan.generateFallbackPlan(profileData);
+                applyNewPlan(fallbackPlan);
+            }, 1000);
+        };
+
+        const sendCoachQuestion = async (rawQuestion) => {
+            const userText = (rawQuestion || "").trim();
+            if (!userText || isChatThinking) return;
+
+            const updatedHistory = [...chatMessages, { sender: "user", text: userText }];
+            setChatMessages(updatedHistory);
+            setChatInput("");
+            setIsChatThinking(true);
+
+            if (apiKey) {
+                try {
+                    const replyText = await coach.askCoachWithGemini(updatedHistory, currentPlan, apiKey);
+                    if (replyText) {
+                        setChatMessages((prev) => [...prev, { sender: "ai", text: replyText }]);
+                        setIsChatThinking(false);
+                        return;
+                    }
+                } catch (err) {
+                    console.error("Chat API error:", err);
+                }
+            }
+
+            setTimeout(() => {
+                const reply = coach.generateSmartCoachReply(userText, currentPlan);
+                setChatMessages((prev) => [...prev, { sender: "ai", text: reply }]);
+                setIsChatThinking(false);
+            }, 500);
+        };
+
+        const handleSendChatMessage = (event) => {
+            event.preventDefault();
+            sendCoachQuestion(chatInput);
+        };
+
+        const handleQuickPromptClick = (promptText) => {
+            sendCoachQuestion(promptText);
+        };
+
+        const handleClearChat = () => {
+            setChatMessages([
+                {
+                    sender: "ai",
+                    text: "Chat cleared! Tap a quick prompt below or ask me any question about your diet plan."
+                }
+            ]);
+        };
+
+        const categorizedGroceries = grocery.categorizeGroceryItems(currentPlan);
+        const selectedGroceryCount = currentPlan
+            ? grocery.countSelectedGroceries(categorizedGroceries, groceryChecked)
+            : 0;
+
+        const toggleGroceryItem = (item) => {
+            setGroceryChecked((prev) => ({ ...prev, [item]: !prev[item] }));
+        };
+
+        const handleDownloadGroceryPDF = (onlySelected = true) => {
+            const result = pdf.exportGroceryPDF({
+                currentPlan,
+                categorized: categorizedGroceries,
+                groceryChecked,
+                onlySelected
+            });
+
+            if (!result.exported && result.reason === "no-items") {
+                showTemporaryNotice("Please select at least one item to download as a PDF!");
+                return;
+            }
+
+            if (result.exported) {
+                showTemporaryNotice(`Downloaded ${result.filename} successfully!`);
+            }
+        };
+
+        const handleSelectPlanFromHistory = (plan) => {
+            setCurrentPlan(plan);
+            setGroceryChecked({});
+            setActiveTab("plan");
+        };
+
+        const handleDeletePlan = (id, event) => {
+            event.stopPropagation();
+            const filtered = savedPlans.filter((plan) => plan.id !== id);
+            setSavedPlans(filtered);
+            storage.savePlans(filtered);
+            if (currentPlan?.id === id) {
+                setCurrentPlan(filtered[0] || null);
+            }
+        };
+
+        return e(
+            "div",
+            { className: "min-h-screen flex flex-col bg-slate-50" },
+            e(Header, {
+                activeTab,
+                onSelectTab: setActiveTab,
+                apiKey,
+                onOpenKeyModal: handleOpenKeyModal
+            }),
+            e(StatusBanner, { message: statusNotice }),
+            e(
+                "main",
+                { className: "flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8" },
+                activeTab === "generator" &&
+                    e(DietGeneratorForm, {
+                        formData,
+                        customDietNote,
+                        isGenerating,
+                        onInputChange: handleInputChange,
+                        onCustomDietNoteChange: setCustomDietNote,
+                        onSubmit: handleGeneratePlan
+                    }),
+                activeTab === "plan" &&
+                    e(DietPlanView, {
+                        currentPlan,
+                        onNavigate: setActiveTab
+                    }),
+                activeTab === "chat" &&
+                    e(CoachChatView, {
+                        currentPlan,
+                        chatMessages,
+                        chatInput,
+                        isChatThinking,
+                        chatEndRef,
+                        onChatInputChange: setChatInput,
+                        onSendMessage: handleSendChatMessage,
+                        onQuickPromptClick: handleQuickPromptClick,
+                        onClearChat: handleClearChat
+                    }),
+                activeTab === "grocery" &&
+                    e(GroceryListView, {
+                        currentPlan,
+                        categorizedGroceries,
+                        groceryChecked,
+                        selectedGroceryCount,
+                        onToggleItem: toggleGroceryItem,
+                        onDownloadPDF: handleDownloadGroceryPDF,
+                        onGoToGenerator: () => setActiveTab("generator")
+                    }),
+                activeTab === "history" &&
+                    e(PlanHistoryView, {
+                        savedPlans,
+                        currentPlan,
+                        onSelectPlan: handleSelectPlanFromHistory,
+                        onDeletePlan: handleDeletePlan
+                    })
+            ),
+            e(ApiKeyModal, {
+                isOpen: showKeyModal,
+                tempApiKey,
+                onChangeTempApiKey: setTempApiKey,
+                onClear: () => setTempApiKey(""),
+                onClose: () => setShowKeyModal(false),
+                onSave: handleSaveApiKey
+            })
+        );
+    }
+
+    DietTracker.App = App;
+})(window);
