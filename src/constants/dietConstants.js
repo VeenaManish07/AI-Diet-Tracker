@@ -54,20 +54,12 @@
     ];
 
     const DEFAULT_FORM_DATA = {
-        age: "26",
-        weight: "72",
-        height: "178",
-        goal: "Weight Loss",
-        activity: "Moderate Exercise (3-4 days/wk)",
-        dietaryRestriction: "Vegetarian"
-    };
-
-    const DEFAULT_INITIAL_PROFILE = {
-        age: 26,
-        weight: 72,
-        height: 178,
-        goal: "Weight Loss",
-        dietaryRestrictions: "Vegetarian"
+        age: "",
+        weight: "",
+        height: "",
+        goal: "",
+        activity: "",
+        dietaryRestriction: ""
     };
 
     const INITIAL_CHAT_MESSAGE = {
@@ -84,7 +76,6 @@
         QUICK_PROMPTS,
         NAV_TABS,
         DEFAULT_FORM_DATA,
-        DEFAULT_INITIAL_PROFILE,
         INITIAL_CHAT_MESSAGE
     };
 })(window);

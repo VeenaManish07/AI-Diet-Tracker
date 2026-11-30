@@ -4,7 +4,7 @@
     const e = React.createElement;
 
     const DietTracker = (global.DietTracker = global.DietTracker || {});
-    const { DEFAULT_FORM_DATA, DEFAULT_INITIAL_PROFILE, INITIAL_CHAT_MESSAGE } = DietTracker.constants;
+    const { DEFAULT_FORM_DATA, INITIAL_CHAT_MESSAGE } = DietTracker.constants;
     const { storage, dietPlan, coach } = DietTracker.services;
     const { grocery, pdf } = DietTracker.utils;
     const {
@@ -81,15 +81,12 @@
 
             try {
                 const parsed = storage.getSavedPlans();
-                if (parsed) {
+                if (parsed && parsed.length > 0) {
                     setSavedPlans(parsed);
-                    if (parsed.length > 0) setCurrentPlan(parsed[0]);
-                } else {
-                    const initialPlan = dietPlan.generateFallbackPlan(DEFAULT_INITIAL_PROFILE);
-                    setCurrentPlan(initialPlan);
-                    setSavedPlans([initialPlan]);
-                    storage.savePlans([initialPlan]);
+                    setCurrentPlan(parsed[0]);
                 }
+                // No saved plans: leave currentPlan null and savedPlans [] so the
+                // app shows its empty states and prompts the user to generate a plan.
             } catch (err) {
                 console.error("Failed to parse local history:", err);
             }
@@ -120,6 +117,48 @@
 
         const handleGeneratePlan = async (event) => {
             event.preventDefault();
+
+            const rawAge = String(formData.age ?? "").trim();
+            const rawWeight = String(formData.weight ?? "").trim();
+            const rawHeight = String(formData.height ?? "").trim();
+
+            const age = Number(rawAge);
+            const weight = Number(rawWeight);
+            const height = Number(rawHeight);
+
+            if (
+                !rawAge ||
+                !Number.isFinite(age) ||
+                age < 10 ||
+                age > 120 ||
+                !rawWeight ||
+                !Number.isFinite(weight) ||
+                weight < 30 ||
+                weight > 300 ||
+                !rawHeight ||
+                !Number.isFinite(height) ||
+                height < 100 ||
+                height > 250
+            ) {
+                showTemporaryNotice("Please enter valid Age (10–120), Weight (30–300 kg), and Height (100–250 cm).");
+                return;
+            }
+
+            if (!formData.goal) {
+                showTemporaryNotice("Please select your Fitness Goal.");
+                return;
+            }
+
+            if (!formData.activity) {
+                showTemporaryNotice("Please select your Activity Level.");
+                return;
+            }
+
+            if (!formData.dietaryRestriction) {
+                showTemporaryNotice("Please select your Dietary Preference.");
+                return;
+            }
+
             setIsGenerating(true);
             setStatusNotice("");
 
@@ -128,9 +167,9 @@
                 : formData.dietaryRestriction;
 
             const profileData = {
-                age: Number(formData.age) || 25,
-                weight: Number(formData.weight) || 70,
-                height: Number(formData.height) || 175,
+                age,
+                weight,
+                height,
                 goal: formData.goal,
                 activity: formData.activity,
                 dietaryRestrictions: finalDietaryString

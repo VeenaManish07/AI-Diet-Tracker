@@ -52,10 +52,11 @@
                                 required: true,
                                 min: "10",
                                 max: "120",
+                                placeholder: "Enter your age",
                                 value: formData.age,
                                 onChange: (event) => onInputChange("age", event.target.value),
                                 className:
-                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800"
+                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800 placeholder:font-normal placeholder:text-slate-400"
                             })
                         ),
                         e(
@@ -71,10 +72,11 @@
                                 required: true,
                                 min: "30",
                                 max: "300",
+                                placeholder: "Enter your weight",
                                 value: formData.weight,
                                 onChange: (event) => onInputChange("weight", event.target.value),
                                 className:
-                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800"
+                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800 placeholder:font-normal placeholder:text-slate-400"
                             })
                         ),
                         e(
@@ -90,10 +92,11 @@
                                 required: true,
                                 min: "100",
                                 max: "250",
+                                placeholder: "Enter your height",
                                 value: formData.height,
                                 onChange: (event) => onInputChange("height", event.target.value),
                                 className:
-                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800"
+                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800 placeholder:font-normal placeholder:text-slate-400"
                             })
                         )
                     ),
@@ -114,8 +117,9 @@
                                     value: formData.goal,
                                     onChange: (event) => onInputChange("goal", event.target.value),
                                     className:
-                                        "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800"
+                                        `w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold ${formData.goal ? "text-slate-800" : "text-slate-400"}`
                                 },
+                                e("option", { value: "", disabled: true, hidden: true }, "Select your fitness goal"),
                                 FITNESS_GOALS.map((goal) => e("option", { key: goal, value: goal }, goal))
                             )
                         ),
@@ -133,8 +137,9 @@
                                     value: formData.activity,
                                     onChange: (event) => onInputChange("activity", event.target.value),
                                     className:
-                                        "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800"
+                                        `w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold ${formData.activity ? "text-slate-800" : "text-slate-400"}`
                                 },
+                                e("option", { value: "", disabled: true, hidden: true }, "Select your activity level"),
                                 ACTIVITY_LEVELS.map((level) => e("option", { key: level, value: level }, level))
                             )
                         )
@@ -153,8 +158,9 @@
                                 value: formData.dietaryRestriction,
                                 onChange: (event) => onInputChange("dietaryRestriction", event.target.value),
                                 className:
-                                    "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold text-slate-800 mb-3"
+                                    `w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl focus:ring-2 focus:ring-emerald-500 focus:outline-none transition font-semibold mb-3 ${formData.dietaryRestriction ? "text-slate-800" : "text-slate-400"}`
                             },
+                            e("option", { value: "", disabled: true, hidden: true }, "Select your dietary preference"),
                             DIETARY_OPTIONS.map((option) => e("option", { key: option, value: option }, option))
                         ),
                         e("input", {
