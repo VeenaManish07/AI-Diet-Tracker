@@ -1,6 +1,6 @@
 (function (global) {
     const DietTracker = (global.DietTracker = global.DietTracker || {});
-    const { GEMINI_API_BASE_URL } = DietTracker.constants;
+    const { API_ENDPOINTS } = DietTracker.constants;
 
     function generateSmartCoachReply(question, currentPlan) {
         const q = question.toLowerCase();
@@ -147,32 +147,13 @@
         );
     }
 
-    async function askCoachWithGemini(updatedHistory, currentPlan, apiKey) {
-        const planContext = currentPlan
-            ? `Active User Profile & Plan:
-- Age: ${currentPlan.profile.age}, Weight: ${currentPlan.profile.weight}kg, Height: ${currentPlan.profile.height}cm
-- Goal: ${currentPlan.profile.goal}
-- Dietary Preference: ${currentPlan.profile.dietaryRestrictions || "None"}
-- Daily Targets: ${currentPlan.summary.calories} kcal, ${currentPlan.summary.protein}g protein, ${currentPlan.summary.carbs}g carbs, ${currentPlan.summary.fats}g fats, ${currentPlan.summary.waterLiters}L water
-- Current Meals: ${(currentPlan.meals || [])
-                  .map((m) => `${m.type} (${m.name} - ${m.calories} kcal, ${m.protein} protein)`)
-                  .join("; ")}`
-            : "No active plan generated yet.";
-
-        const systemPrompt = `You are an expert, practical AI Nutritionist and Health Coach. Directly answer the user's specific question using their active diet plan and profile details. Use clear bullet points, exact numbers, and actionable food options. Keep responses concise (under 200 words) and avoid markdown asterisks for bolding so plain text renders cleanly.\n\n${planContext}`;
-
-        const conversationContents = updatedHistory.slice(-6).map((msg) => ({
-            role: msg.sender === "user" ? "user" : "model",
-            parts: [{ text: msg.text }]
-        }));
-
-        const apiUrl = `${GEMINI_API_BASE_URL}?key=${apiKey}`;
-        const response = await fetch(apiUrl, {
+    async function askCoachWithGemini(updatedHistory, currentPlan) {
+        const response = await fetch(API_ENDPOINTS.COACH_CHAT, {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({
-                contents: conversationContents,
-                systemInstruction: { parts: [{ text: systemPrompt }] }
+                history: updatedHistory,
+                currentPlan: currentPlan || null
             })
         });
 
@@ -181,8 +162,7 @@
         }
 
         const result = await response.json();
-        const replyText = result.candidates?.[0]?.content?.parts?.[0]?.text;
-        return replyText ? replyText.replace(/\*\*/g, "") : null;
+        return typeof result.reply === "string" && result.reply.trim() ? result.reply : null;
     }
 
     DietTracker.services = DietTracker.services || {};

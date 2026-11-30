@@ -1,6 +1,6 @@
 (function (global) {
     const DietTracker = (global.DietTracker = global.DietTracker || {});
-    const { GEMINI_API_BASE_URL } = DietTracker.constants;
+    const { API_ENDPOINTS } = DietTracker.constants;
 
     function formatPlanDate() {
         return new Date().toLocaleDateString("en-US", {
@@ -102,109 +102,50 @@
         };
     }
 
-    function buildDietPlanPrompt(profileData) {
-        return `Generate a structured daily diet and nutrition plan for a person with this profile:
-- Age: ${profileData.age} years
-- Weight: ${profileData.weight} kg
-- Height: ${profileData.height} cm
-- Fitness Goal: ${profileData.goal}
-- Activity Level: ${profileData.activity}
-- Dietary Restrictions/Preferences: ${profileData.dietaryRestrictions}
-
-Return ONLY a valid JSON object with this EXACT structure (no markdown fences around the json, just raw json):
-{
-  "summary": {
-    "calories": number,
-    "protein": number,
-    "carbs": number,
-    "fats": number,
-    "waterLiters": number
-  },
-  "meals": [
-    {
-      "type": "Breakfast",
-      "time": "8:00 AM",
-      "name": "Meal name",
-      "calories": number,
-      "protein": "30g",
-      "carbs": "40g",
-      "fats": "12g",
-      "ingredients": ["item 1", "item 2", "item 3"]
-    },
-    {
-      "type": "Lunch",
-      "time": "1:00 PM",
-      "name": "Meal name",
-      "calories": number,
-      "protein": "45g",
-      "carbs": "50g",
-      "fats": "15g",
-      "ingredients": ["item 1", "item 2"]
-    },
-    {
-      "type": "Afternoon Snack",
-      "time": "4:30 PM",
-      "name": "Meal name",
-      "calories": number,
-      "protein": "20g",
-      "carbs": "20g",
-      "fats": "8g",
-      "ingredients": ["item 1", "item 2"]
-    },
-    {
-      "type": "Dinner",
-      "time": "7:30 PM",
-      "name": "Meal name",
-      "calories": number,
-      "protein": "40g",
-      "carbs": "35g",
-      "fats": "14g",
-      "ingredients": ["item 1", "item 2"]
-    }
-  ],
-  "tips": ["Tip 1", "Tip 2", "Tip 3"]
-}`;
-    }
-
-    async function generatePlanWithGemini(profileData, apiKey) {
-        const promptText = buildDietPlanPrompt(profileData);
-        const apiUrl = `${GEMINI_API_BASE_URL}?key=${apiKey}`;
-
-        const response = await fetch(apiUrl, {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({
-                contents: [{ parts: [{ text: promptText }] }],
-                generationConfig: {
-                    responseMimeType: "application/json"
-                }
-            })
+    async function checkBackendHealth() {
+        const response = await fetch(API_ENDPOINTS.HEALTH, {
+            method: "GET",
+            headers: { Accept: "application/json" }
         });
 
         if (!response.ok) {
-            throw new Error(`API HTTP Error: ${response.status}`);
+            throw new Error(`Health check HTTP Error: ${response.status}`);
+        }
+
+        return await response.json();
+    }
+
+    async function generatePlanWithGemini(profileData) {
+        const response = await fetch(API_ENDPOINTS.DIET_GENERATE, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(profileData)
+        });
+
+        if (!response.ok) {
+            let errorMessage = `API HTTP Error: ${response.status}`;
+            try {
+                const errPayload = await response.json();
+                if (errPayload?.error?.message) {
+                    errorMessage = errPayload.error.message;
+                }
+            } catch {
+                // Ignore non-JSON error body
+            }
+            throw new Error(errorMessage);
         }
 
         const data = await response.json();
-        const rawJsonText = data.candidates?.[0]?.content?.parts?.[0]?.text;
-
-        if (!rawJsonText) {
+        if (!data || !data.summary || !Array.isArray(data.meals)) {
             return null;
         }
 
-        const parsedAI = JSON.parse(rawJsonText);
-        return {
-            id: "plan_" + Date.now(),
-            date: formatPlanDate(),
-            profile: profileData,
-            summary: parsedAI.summary,
-            meals: parsedAI.meals,
-            tips: parsedAI.tips
-        };
+        return data;
     }
 
     DietTracker.services = DietTracker.services || {};
     DietTracker.services.dietPlan = {
+        checkBackendHealth,
         generateFallbackPlan,
         generatePlanWithGemini
     };

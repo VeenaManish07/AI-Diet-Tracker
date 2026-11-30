@@ -5,7 +5,18 @@
     const { NAV_TABS } = DietTracker.constants;
     const { Icon } = DietTracker.components;
 
-    function Header({ activeTab, onSelectTab, apiKey, onOpenKeyModal }) {
+    function Header({ activeTab, onSelectTab, backendStatus, onOpenStatusModal }) {
+        const isAiReady = Boolean(backendStatus && backendStatus.geminiConfigured);
+        const isChecking = Boolean(backendStatus && backendStatus.checking);
+
+        const badgeClass = isChecking
+            ? "bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100"
+            : isAiReady
+            ? "bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100"
+            : "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100";
+
+        const badgeLabel = isChecking ? "Checking AI" : isAiReady ? "AI Ready" : "Local Mode";
+
         return e(
             "header",
             { className: "bg-white border-b border-slate-200 sticky top-0 z-40" },
@@ -58,16 +69,12 @@
                     e(
                         "button",
                         {
-                            onClick: onOpenKeyModal,
-                            className: `p-2 rounded-xl text-xs font-bold transition flex items-center space-x-1 border ${
-                                apiKey
-                                    ? "bg-emerald-50 border-emerald-300 text-emerald-700 hover:bg-emerald-100"
-                                    : "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100"
-                            }`,
-                            title: "Configure Gemini API Key"
+                            onClick: onOpenStatusModal,
+                            className: `p-2 rounded-xl text-xs font-bold transition flex items-center space-x-1 border ${badgeClass}`,
+                            title: "View AI Backend Status"
                         },
-                        e(Icon, { name: "key", size: 16 }),
-                        e("span", { className: "hidden lg:inline" }, apiKey ? "API Key Set" : "Add Key")
+                        e(Icon, { name: "server", size: 16 }),
+                        e("span", { className: "hidden lg:inline" }, badgeLabel)
                     )
                 )
             )

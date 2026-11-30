@@ -21,10 +21,13 @@
     function App() {
         const [activeTab, setActiveTab] = useState("generator");
 
-        // API Key & Key Modal State
-        const [apiKey, setApiKey] = useState(() => storage.getApiKey());
-        const [showKeyModal, setShowKeyModal] = useState(false);
-        const [tempApiKey, setTempApiKey] = useState("");
+        // Backend AI Status & Modal State
+        const [backendStatus, setBackendStatus] = useState({
+            checking: true,
+            reachable: false,
+            geminiConfigured: false
+        });
+        const [showStatusModal, setShowStatusModal] = useState(false);
 
         // Fluid Form Input State
         const [formData, setFormData] = useState(DEFAULT_FORM_DATA);
@@ -54,7 +57,28 @@
             noticeTimeoutRef.current = setTimeout(() => setStatusNotice(""), 3000);
         };
 
+        const refreshBackendStatus = async () => {
+            setBackendStatus((prev) => ({ ...prev, checking: true }));
+            try {
+                const health = await dietPlan.checkBackendHealth();
+                setBackendStatus({
+                    checking: false,
+                    reachable: Boolean(health && health.ok),
+                    geminiConfigured: Boolean(health && health.geminiConfigured)
+                });
+            } catch {
+                setBackendStatus({
+                    checking: false,
+                    reachable: false,
+                    geminiConfigured: false
+                });
+            }
+        };
+
         useEffect(() => {
+            storage.clearLegacyApiKey();
+            refreshBackendStatus();
+
             try {
                 const parsed = storage.getSavedPlans();
                 if (parsed) {
@@ -85,18 +109,9 @@
             setActiveTab("plan");
         };
 
-        const handleOpenKeyModal = () => {
-            setTempApiKey(apiKey);
-            setShowKeyModal(true);
-        };
-
-        const handleSaveApiKey = (event) => {
-            event.preventDefault();
-            const trimmed = tempApiKey.trim();
-            setApiKey(trimmed);
-            storage.saveApiKey(trimmed);
-            setShowKeyModal(false);
-            showTemporaryNotice(trimmed ? "Custom Gemini API Key saved!" : "Using built-in/fallback generator mode.");
+        const handleOpenStatusModal = () => {
+            setShowStatusModal(true);
+            refreshBackendStatus();
         };
 
         const handleInputChange = (field, value) => {
@@ -121,17 +136,15 @@
                 dietaryRestrictions: finalDietaryString
             };
 
-            if (apiKey) {
-                try {
-                    const formattedPlan = await dietPlan.generatePlanWithGemini(profileData, apiKey);
-                    if (formattedPlan) {
-                        applyNewPlan(formattedPlan);
-                        return;
-                    }
-                } catch (err) {
-                    console.warn("Gemini API call failed. Falling back to local engine:", err);
-                    setStatusNotice("Note: Gemini API call failed. Used local AI engine fallback.");
+            try {
+                const formattedPlan = await dietPlan.generatePlanWithGemini(profileData);
+                if (formattedPlan) {
+                    applyNewPlan(formattedPlan);
+                    return;
                 }
+            } catch (err) {
+                console.warn("Backend diet generation unavailable. Falling back to local engine:", err);
+                setStatusNotice("Note: Live AI backend unavailable. Used local AI engine fallback.");
             }
 
             setTimeout(() => {
@@ -149,17 +162,15 @@
             setChatInput("");
             setIsChatThinking(true);
 
-            if (apiKey) {
-                try {
-                    const replyText = await coach.askCoachWithGemini(updatedHistory, currentPlan, apiKey);
-                    if (replyText) {
-                        setChatMessages((prev) => [...prev, { sender: "ai", text: replyText }]);
-                        setIsChatThinking(false);
-                        return;
-                    }
-                } catch (err) {
-                    console.error("Chat API error:", err);
+            try {
+                const replyText = await coach.askCoachWithGemini(updatedHistory, currentPlan);
+                if (replyText) {
+                    setChatMessages((prev) => [...prev, { sender: "ai", text: replyText }]);
+                    setIsChatThinking(false);
+                    return;
                 }
+            } catch (err) {
+                console.warn("Backend chat unavailable. Falling back to local coach:", err);
             }
 
             setTimeout(() => {
@@ -236,8 +247,8 @@
             e(Header, {
                 activeTab,
                 onSelectTab: setActiveTab,
-                apiKey,
-                onOpenKeyModal: handleOpenKeyModal
+                backendStatus,
+                onOpenStatusModal: handleOpenStatusModal
             }),
             e(StatusBanner, { message: statusNotice }),
             e(
@@ -288,12 +299,10 @@
                     })
             ),
             e(ApiKeyModal, {
-                isOpen: showKeyModal,
-                tempApiKey,
-                onChangeTempApiKey: setTempApiKey,
-                onClear: () => setTempApiKey(""),
-                onClose: () => setShowKeyModal(false),
-                onSave: handleSaveApiKey
+                isOpen: showStatusModal,
+                backendStatus,
+                onRefreshStatus: refreshBackendStatus,
+                onClose: () => setShowStatusModal(false)
             })
         );
     }

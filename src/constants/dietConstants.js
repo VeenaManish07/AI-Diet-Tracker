@@ -2,12 +2,14 @@
     const DietTracker = (global.DietTracker = global.DietTracker || {});
 
     const STORAGE_KEYS = {
-        API_KEY: "gemini_user_api_key",
         SAVED_PLANS: "ai_diet_plans"
     };
 
-    const GEMINI_API_BASE_URL =
-        "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent";
+    const API_ENDPOINTS = {
+        HEALTH: "/api/health",
+        DIET_GENERATE: "/api/diet/generate",
+        COACH_CHAT: "/api/coach/chat"
+    };
 
     const DIETARY_OPTIONS = [
         "No Restrictions",
@@ -75,7 +77,7 @@
 
     DietTracker.constants = {
         STORAGE_KEYS,
-        GEMINI_API_BASE_URL,
+        API_ENDPOINTS,
         DIETARY_OPTIONS,
         FITNESS_GOALS,
         ACTIVITY_LEVELS,

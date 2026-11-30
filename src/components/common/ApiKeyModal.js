@@ -4,8 +4,34 @@
     const DietTracker = (global.DietTracker = global.DietTracker || {});
     const { Icon } = DietTracker.components;
 
-    function ApiKeyModal({ isOpen, tempApiKey, onChangeTempApiKey, onClear, onClose, onSave }) {
+    function ApiKeyModal({ isOpen, backendStatus, onRefreshStatus, onClose }) {
         if (!isOpen) return null;
+
+        const isChecking = Boolean(backendStatus && backendStatus.checking);
+        const isReachable = Boolean(backendStatus && backendStatus.reachable);
+        const isGeminiReady = Boolean(backendStatus && backendStatus.geminiConfigured);
+
+        const statusBadgeClass = isChecking
+            ? "bg-slate-100 text-slate-700"
+            : isGeminiReady
+            ? "bg-emerald-100 text-emerald-800"
+            : "bg-amber-100 text-amber-800";
+
+        const statusTitle = isChecking
+            ? "Checking backend connection..."
+            : isGeminiReady
+            ? "Server Gemini AI Active"
+            : isReachable
+            ? "Backend Online (Local Fallback Mode)"
+            : "Offline / Local Fallback Mode";
+
+        const statusDescription = isChecking
+            ? "Verifying /api/health availability..."
+            : isGeminiReady
+            ? "Diet generation and AI coaching are powered securely by the backend server using server-side Gemini credentials."
+            : isReachable
+            ? "The backend API is reachable, but GEMINI_API_KEY is not configured on the server yet. The app automatically uses its built-in local nutrition engine."
+            : "Backend endpoints are currently unreachable. The app automatically uses its built-in local nutrition and coaching engine.";
 
         return e(
             "div",
@@ -19,8 +45,8 @@
                     e(
                         "h3",
                         { className: "text-lg font-extrabold text-slate-900 flex items-center space-x-2" },
-                        e(Icon, { name: "key", size: 18, className: "text-emerald-600" }),
-                        e("span", null, "Gemini API Key")
+                        e(Icon, { name: "server", size: 18, className: "text-emerald-600" }),
+                        e("span", null, "AI Engine Status")
                     ),
                     e(
                         "button",
@@ -32,41 +58,47 @@
                     )
                 ),
                 e(
-                    "p",
-                    { className: "text-xs text-slate-600 leading-relaxed" },
-                    "Enter a Gemini API key to generate live AI meal plans and chat responses. Without a key, the app automatically uses its built-in nutrition engine. Your key is stored only in your browser."
+                    "div",
+                    { className: `inline-flex items-center space-x-2 px-3 py-1.5 rounded-xl text-xs font-bold ${statusBadgeClass}` },
+                    e(Icon, {
+                        name: isChecking ? "loader-2" : isGeminiReady ? "check-circle-2" : "alert-circle",
+                        size: 14,
+                        className: isChecking ? "animate-spin" : ""
+                    }),
+                    e("span", null, statusTitle)
                 ),
                 e(
-                    "form",
-                    { onSubmit: onSave, className: "space-y-4" },
-                    e("input", {
-                        type: "password",
-                        value: tempApiKey,
-                        onChange: (event) => onChangeTempApiKey(event.target.value),
-                        placeholder: "AIza...",
-                        className:
-                            "w-full px-3.5 py-2.5 bg-slate-50 border border-slate-300 rounded-xl text-sm focus:ring-2 focus:ring-emerald-500 focus:outline-none"
-                    }),
+                    "p",
+                    { className: "text-xs text-slate-600 leading-relaxed" },
+                    statusDescription
+                ),
+                e(
+                    "p",
+                    { className: "text-[11px] text-slate-500 leading-relaxed bg-slate-50 border border-slate-200 rounded-xl p-3" },
+                    "No browser API key is needed. All Gemini API requests are handled server-side to protect credentials."
+                ),
+                e(
+                    "div",
+                    { className: "flex justify-end space-x-2 pt-1" },
                     e(
-                        "div",
-                        { className: "flex justify-end space-x-2" },
-                        e(
-                            "button",
-                            {
-                                type: "button",
-                                onClick: onClear,
-                                className: "px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 rounded-xl"
-                            },
-                            "Clear"
-                        ),
-                        e(
-                            "button",
-                            {
-                                type: "submit",
-                                className: "px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl"
-                            },
-                            "Save Key"
-                        )
+                        "button",
+                        {
+                            type: "button",
+                            onClick: onRefreshStatus,
+                            disabled: isChecking,
+                            className:
+                                "px-4 py-2 text-xs font-bold text-slate-600 hover:bg-slate-100 disabled:opacity-50 rounded-xl"
+                        },
+                        isChecking ? "Checking..." : "Refresh Status"
+                    ),
+                    e(
+                        "button",
+                        {
+                            type: "button",
+                            onClick: onClose,
+                            className: "px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl"
+                        },
+                        "Close"
                     )
                 )
             )

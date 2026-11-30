@@ -2,12 +2,12 @@
     const DietTracker = (global.DietTracker = global.DietTracker || {});
     const { STORAGE_KEYS } = DietTracker.constants;
 
-    function getApiKey() {
-        return localStorage.getItem(STORAGE_KEYS.API_KEY) || "";
-    }
-
-    function saveApiKey(key) {
-        localStorage.setItem(STORAGE_KEYS.API_KEY, key);
+    function clearLegacyApiKey() {
+        try {
+            localStorage.removeItem("gemini_user_api_key");
+        } catch {
+            // Ignore storage access errors
+        }
     }
 
     function getSavedPlans() {
@@ -22,8 +22,7 @@
 
     DietTracker.services = DietTracker.services || {};
     DietTracker.services.storage = {
-        getApiKey,
-        saveApiKey,
+        clearLegacyApiKey,
         getSavedPlans,
         savePlans
     };
