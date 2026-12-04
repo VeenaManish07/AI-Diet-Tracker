@@ -1,9 +1,19 @@
-const { enforceMethod, readJsonBody, sendJson, sendError } = require("../_lib/http");
+const {
+    enforceMethod,
+    enforceJsonContentType,
+    readJsonBody,
+    sendJson,
+    sendError
+} = require("../_lib/http");
 const { validateCoachRequest } = require("../_lib/validation");
 const { askNutritionCoach, GeminiServiceError } = require("../_lib/geminiService");
 
 module.exports = async function handler(req, res) {
     if (!enforceMethod(req, res, ["POST"])) {
+        return;
+    }
+
+    if (!enforceJsonContentType(req, res)) {
         return;
     }
 
