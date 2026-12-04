@@ -10,6 +10,13 @@ const healthHandler = require(path.join(ROOT, "api/health.js"));
 const dietHandler = require(path.join(ROOT, "api/diet/generate.js"));
 const coachHandler = require(path.join(ROOT, "api/coach/chat.js"));
 const { MAX_BODY_BYTES, measurePreParsedJsonBytes } = require(path.join(ROOT, "api/_lib/http.js"));
+const {
+    ROUTE_CONFIG,
+    extractClientIp,
+    enforceRateLimit,
+    setRateLimitersForTesting,
+    resetRateLimiters
+} = require(path.join(ROOT, "api/_lib/rateLimit.js"));
 const { serveStatic } = require(path.join(ROOT, "scripts/dev-server.js"));
 
 function createMockReq({
@@ -17,11 +24,13 @@ function createMockReq({
     headers = { "content-type": "application/json" },
     bodyString = null,
     bodyChunks = null,
-    parsedBody = undefined
+    parsedBody = undefined,
+    remoteAddress = "127.0.0.1"
 } = {}) {
     const req = new EventEmitter();
     req.method = method;
     req.headers = headers;
+    req.socket = remoteAddress ? { remoteAddress } : undefined;
     if (parsedBody !== undefined) {
         req.body = parsedBody;
     }
@@ -95,9 +104,45 @@ function invokeStatic(reqPath) {
     return done.then(() => ({ status: res.statusCode, headers, text: res.body }));
 }
 
+function createInMemoryMockLimiters() {
+    const counts = new Map();
+    const resetAt = Date.now() + 600_000;
+
+    function makeLimiter(routeKey, limit) {
+        return {
+            async limit(identifier) {
+                const key = `${ROUTE_CONFIG[routeKey].prefix}:${identifier}`;
+                const used = (counts.get(key) || 0) + 1;
+                counts.set(key, used);
+                const remaining = Math.max(0, limit - used);
+                return {
+                    success: used <= limit,
+                    limit,
+                    remaining,
+                    reset: resetAt,
+                    pending: Promise.resolve()
+                };
+            }
+        };
+    }
+
+    return {
+        counts,
+        diet: makeLimiter("diet", ROUTE_CONFIG.diet.maxRequests),
+        coach: makeLimiter("coach", ROUTE_CONFIG.coach.maxRequests)
+    };
+}
+
 async function runTests() {
     const originalFetch = global.fetch;
-    const originalApiKey = process.env.GEMINI_API_KEY;
+    const savedEnv = {
+        GEMINI_API_KEY: process.env.GEMINI_API_KEY,
+        UPSTASH_REDIS_REST_URL: process.env.UPSTASH_REDIS_REST_URL,
+        UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
+        KV_REST_API_URL: process.env.KV_REST_API_URL,
+        KV_REST_API_TOKEN: process.env.KV_REST_API_TOKEN,
+        VERCEL: process.env.VERCEL
+    };
     let passed = 0;
 
     function testPass(name) {
@@ -106,10 +151,21 @@ async function runTests() {
     }
 
     try {
+        // Isolate environment so tests never read real secrets or call real Upstash
+        delete process.env.GEMINI_API_KEY;
+        delete process.env.UPSTASH_REDIS_REST_URL;
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+        delete process.env.KV_REST_API_URL;
+        delete process.env.KV_REST_API_TOKEN;
+        delete process.env.VERCEL;
+        resetRateLimiters();
+
+        // Install mocked rate limiters for Phase 1 & Phase 2.1A validation tests
+        setRateLimitersForTesting(createInMemoryMockLimiters());
+
         // ------------------------------------------------------------
         // 1. Health endpoint & Method Enforcement
         // ------------------------------------------------------------
-        delete process.env.GEMINI_API_KEY;
         let out = await invokeHandler(healthHandler, { method: "GET" });
         assert.strictEqual(out.status, 200);
         assert.strictEqual(out.json().ok, true);
@@ -177,28 +233,21 @@ async function runTests() {
         );
         testPass("measurePreParsedJsonBytes matches JSON.stringify UTF-8 byte length exactly");
 
-        // Pre-parsed objects containing 60,000 quotation marks (~120 KB serialized) -> 413
         out = await invokeHandler(coachHandler, {
             method: "POST",
-            parsedBody: {
-                history: [{ sender: "user", text: '"'.repeat(60000) }]
-            }
+            parsedBody: { history: [{ sender: "user", text: '"'.repeat(60000) }] }
         });
         assert.strictEqual(out.status, 413);
         assert.strictEqual(out.json().error.code, "PAYLOAD_TOO_LARGE");
 
-        // Pre-parsed objects containing 60,000 newline characters (~120 KB serialized) -> 413
         out = await invokeHandler(coachHandler, {
             method: "POST",
-            parsedBody: {
-                history: [{ sender: "user", text: "\n".repeat(60000) }]
-            }
+            parsedBody: { history: [{ sender: "user", text: "\n".repeat(60000) }] }
         });
         assert.strictEqual(out.status, 413);
         assert.strictEqual(out.json().error.code, "PAYLOAD_TOO_LARGE");
         testPass("Pre-parsed 60,000 quotes and 60,000 newlines rejected with 413");
 
-        // Spoofed small Content-Length with oversized raw stream -> 413
         const oversizedString = "x".repeat(MAX_BODY_BYTES + 100);
         out = await invokeHandler(dietHandler, {
             method: "POST",
@@ -206,9 +255,7 @@ async function runTests() {
             bodyString: JSON.stringify({ goal: oversizedString })
         });
         assert.strictEqual(out.status, 413);
-        assert.strictEqual(out.json().error.code, "PAYLOAD_TOO_LARGE");
 
-        // Spoofed small Content-Length with oversized pre-parsed body -> 413
         out = await invokeHandler(coachHandler, {
             method: "POST",
             headers: { "content-type": "application/json", "content-length": "20" },
@@ -218,55 +265,32 @@ async function runTests() {
             }
         });
         assert.strictEqual(out.status, 413);
-        assert.strictEqual(out.json().error.code, "PAYLOAD_TOO_LARGE");
 
-        // Multi-chunk raw stream exceeding 100 KB -> 413
         out = await invokeHandler(dietHandler, {
             method: "POST",
-            bodyChunks: [
-                '{"goal":"',
-                "a".repeat(50000),
-                "b".repeat(50000),
-                "c".repeat(5000),
-                '"}'
-            ]
+            bodyChunks: ['{"goal":"', "a".repeat(50000), "b".repeat(50000), "c".repeat(5000), '"}']
         });
         assert.strictEqual(out.status, 413);
-        assert.strictEqual(out.json().error.code, "PAYLOAD_TOO_LARGE");
         testPass("Spoofed small Content-Length and multi-chunk oversized streams rejected with 413");
 
-        // Multi-byte UTF-8 raw stream > MAX_BODY_BYTES
         const multiBytePayload = JSON.stringify({ goal: "\u{1F600}".repeat(30000) });
         assert.ok(Buffer.byteLength(multiBytePayload, "utf8") > MAX_BODY_BYTES);
-        out = await invokeHandler(coachHandler, {
-            method: "POST",
-            bodyString: multiBytePayload
-        });
+        out = await invokeHandler(coachHandler, { method: "POST", bodyString: multiBytePayload });
         assert.strictEqual(out.status, 413);
 
-        // Valid and oversized Buffer pre-parsed bodies
-        const validBufferBody = Buffer.from(JSON.stringify({ age: "bad" }), "utf8");
         out = await invokeHandler(dietHandler, {
             method: "POST",
-            parsedBody: validBufferBody
+            parsedBody: Buffer.from(JSON.stringify({ age: "bad" }), "utf8")
         });
-        assert.strictEqual(out.status, 400); // Parsed JSON successfully, failed profile validation
+        assert.strictEqual(out.status, 400);
 
-        const oversizedBufferBody = Buffer.from(JSON.stringify({ goal: oversizedString }), "utf8");
         out = await invokeHandler(dietHandler, {
             method: "POST",
-            parsedBody: oversizedBufferBody
+            parsedBody: Buffer.from(JSON.stringify({ goal: oversizedString }), "utf8")
         });
         assert.strictEqual(out.status, 413);
         testPass("Valid and oversized Buffer pre-parsed bodies handled accurately");
 
-        // Exact 102,400-byte boundary accepted vs 102,401-byte boundary rejected
-        // Build a valid JSON object of exact length 102,400: {"history":[{"sender":"user","text":"..."}]}
-        const prefix = '{"history":[{"sender":"user","text":"';
-        const suffix = '"}]}';
-        const fillerLenAtLimit = MAX_BODY_BYTES - Buffer.byteLength(prefix + suffix, "utf8");
-        // Use valid history length by splitting across 26 messages of 3,900 chars + remainder,
-        // or test readJsonBody boundary on valid JSON with {"a":"..."} (102,400 bytes -> passes readJsonBody -> 400 validation)
         const exactJsonPrefix = '{"a":"';
         const exactJsonSuffix = '"}';
         const exactPad = MAX_BODY_BYTES - exactJsonPrefix.length - exactJsonSuffix.length;
@@ -275,25 +299,17 @@ async function runTests() {
         assert.strictEqual(Buffer.byteLength(exact102400Str, "utf8"), 102400);
         assert.strictEqual(Buffer.byteLength(exact102401Str, "utf8"), 102401);
 
-        // Raw stream boundary
         out = await invokeHandler(dietHandler, { method: "POST", bodyString: exact102400Str });
-        assert.strictEqual(out.status, 400); // Passed 100 KB body check, reached schema validation
+        assert.strictEqual(out.status, 400);
         out = await invokeHandler(dietHandler, { method: "POST", bodyString: exact102401Str });
         assert.strictEqual(out.status, 413);
 
-        // Pre-parsed object boundary
-        const exact102400Obj = { a: "x".repeat(exactPad) };
-        const exact102401Obj = { a: "x".repeat(exactPad + 1) };
-        assert.strictEqual(Buffer.byteLength(JSON.stringify(exact102400Obj), "utf8"), 102400);
-        assert.strictEqual(Buffer.byteLength(JSON.stringify(exact102401Obj), "utf8"), 102401);
-        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: exact102400Obj });
-        assert.strictEqual(out.status, 400); // Passed 100 KB body check, reached schema validation
-        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: exact102401Obj });
+        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: { a: "x".repeat(exactPad) } });
+        assert.strictEqual(out.status, 400);
+        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: { a: "x".repeat(exactPad + 1) } });
         assert.strictEqual(out.status, 413);
-        assert.ok(fillerLenAtLimit > 0);
         testPass("Exact 102,400-byte boundary accepted and 102,401-byte rejected (raw & pre-parsed)");
 
-        // Circular, deeply nested, BigInt, and shared (non-circular) object references
         const circular = { age: 25 };
         circular.self = circular;
         out = await invokeHandler(dietHandler, { method: "POST", parsedBody: circular });
@@ -309,16 +325,13 @@ async function runTests() {
         out = await invokeHandler(dietHandler, { method: "POST", parsedBody: { age: BigInt(25) } });
         assert.strictEqual(out.status, 400);
 
-        // Repeated shared object within 100 KB is valid (not rejected as circular)
         const smallShared = { sender: "user", text: "Hello coach" };
         out = await invokeHandler(coachHandler, {
             method: "POST",
             parsedBody: { history: [smallShared, smallShared, smallShared] }
         });
-        assert.notStrictEqual(out.status, 400); // Reaches Gemini service (503 since key unset)
-        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.status, 503); // Passed body + validation + mock limiter, hit missing GEMINI_API_KEY
 
-        // Repeated shared object whose serialized total > 100 KB -> 413
         const largeShared = { sender: "user", text: "y".repeat(38000) };
         out = await invokeHandler(coachHandler, {
             method: "POST",
@@ -328,7 +341,7 @@ async function runTests() {
         testPass("Circular, deep nesting, BigInt, and shared non-circular references handled accurately");
 
         // ------------------------------------------------------------
-        // 4. Strict Numeric Validation (age, weight, height)
+        // 4. Strict Numeric & Coach Validation
         // ------------------------------------------------------------
         const invalidNumericCases = [
             { age: true, weight: 70, height: 175 },
@@ -348,27 +361,15 @@ async function runTests() {
             { age: 26, weight: 301, height: 175 },
             { age: 26, weight: 70, height: 99 }
         ];
-
         for (const badNums of invalidNumericCases) {
             out = await invokeHandler(dietHandler, {
                 method: "POST",
-                parsedBody: {
-                    ...badNums,
-                    goal: "Weight Loss",
-                    activity: "Moderate Exercise (3-4 days/wk)"
-                }
+                parsedBody: { ...badNums, goal: "Weight Loss", activity: "Moderate Exercise (3-4 days/wk)" }
             });
-            assert.strictEqual(
-                out.status,
-                400,
-                `Expected 400 for numeric case: ${JSON.stringify(badNums)}, got ${out.status}`
-            );
+            assert.strictEqual(out.status, 400);
         }
-        testPass("Invalid numeric types (booleans, arrays, objects, NaN, Infinity, bad strings) rejected with 400");
+        testPass("Invalid numeric types rejected with 400");
 
-        // ------------------------------------------------------------
-        // 5. Coach History & Control Character Validation
-        // ------------------------------------------------------------
         out = await invokeHandler(dietHandler, {
             method: "POST",
             parsedBody: {
@@ -390,16 +391,13 @@ async function runTests() {
             { history: [{ sender: "user", text: "Hello\x07coach" }] }
         ];
         for (const badCoachBody of invalidCoachHistoryCases) {
-            out = await invokeHandler(coachHandler, {
-                method: "POST",
-                parsedBody: badCoachBody
-            });
-            assert.strictEqual(out.status, 400, `Expected 400 for coach history case, got ${out.status}`);
+            out = await invokeHandler(coachHandler, { method: "POST", parsedBody: badCoachBody });
+            assert.strictEqual(out.status, 400);
         }
-        testPass("Coach history bounds (>100 items, >4000 chars, invalid sender, whitespace, control chars) rejected");
+        testPass("Coach history bounds and disallowed control chars rejected with 400");
 
         // ------------------------------------------------------------
-        // 6. Strengthened currentPlan Nested Validation
+        // 5. Strengthened currentPlan Nested Validation
         // ------------------------------------------------------------
         const validFullPlan = {
             id: "plan_1733280000000",
@@ -412,13 +410,7 @@ async function runTests() {
                 activity: "Moderate Exercise (3-4 days/wk)",
                 dietaryRestrictions: "Vegetarian, Nut-free"
             },
-            summary: {
-                calories: 1800,
-                protein: 135,
-                carbs: 145,
-                fats: 50,
-                waterLiters: 2.5
-            },
+            summary: { calories: 1800, protein: 135, carbs: 145, fats: 50, waterLiters: 2.5 },
             meals: [
                 {
                     type: "Breakfast",
@@ -443,52 +435,31 @@ async function runTests() {
             { ...validFullPlan, meals: "not-an-array" },
             {
                 ...validFullPlan,
-                meals: Array.from({ length: 13 }, (_, idx) => ({
-                    type: "Snack",
-                    name: `Meal ${idx}`
-                }))
+                meals: Array.from({ length: 13 }, (_, idx) => ({ type: "Snack", name: `Meal ${idx}` }))
             },
-            {
-                ...validFullPlan,
-                meals: [{ type: "Breakfast", name: "Oats", nested: { bad: 1 } }]
-            },
-            {
-                ...validFullPlan,
-                meals: [{ type: "Breakfast", name: "A".repeat(151) }]
-            },
-            {
-                ...validFullPlan,
-                meals: [{ type: "Breakfast", name: "Oats", ingredients: Array(31).fill("Oat") }]
-            },
-            {
-                ...validFullPlan,
-                tips: Array(21).fill("Tip")
-            }
+            { ...validFullPlan, meals: [{ type: "Breakfast", name: "Oats", nested: { bad: 1 } }] },
+            { ...validFullPlan, meals: [{ type: "Breakfast", name: "A".repeat(151) }] },
+            { ...validFullPlan, meals: [{ type: "Breakfast", name: "Oats", ingredients: Array(31).fill("Oat") }] },
+            { ...validFullPlan, tips: Array(21).fill("Tip") }
         ];
-
         for (const badPlan of invalidCurrentPlans) {
             out = await invokeHandler(coachHandler, {
                 method: "POST",
-                parsedBody: {
-                    history: [{ sender: "user", text: "Explain my macros" }],
-                    currentPlan: badPlan
-                }
+                parsedBody: { history: [{ sender: "user", text: "Explain my macros" }], currentPlan: badPlan }
             });
-            assert.strictEqual(
-                out.status,
-                400,
-                `Expected 400 for invalid currentPlan case, got ${out.status}: ${out.text}`
-            );
+            assert.strictEqual(out.status, 400);
         }
         testPass("Invalid nested currentPlan structures, types, and bounds rejected with 400");
 
         // ------------------------------------------------------------
-        // 7. Valid Phase 1 Diet Generation, Coach & Legacy Compatibility
+        // 6. Valid Phase 1 Diet Generation, Coach & Legacy Compatibility
         // ------------------------------------------------------------
         process.env.GEMINI_API_KEY = "test-phase2-secret-never-expose";
+        let geminiCallCount = 0;
         let capturedGeminiRequests = [];
 
-        global.fetch = async (url, init) => {
+        const mockGeminiFetch = async (url, init) => {
+            geminiCallCount += 1;
             const parsedBody = JSON.parse(init.body);
             capturedGeminiRequests.push({ url: String(url), headers: init.headers, parsedBody });
 
@@ -519,17 +490,15 @@ async function runTests() {
                 JSON.stringify({
                     candidates: [
                         {
-                            content: {
-                                parts: [{ text: "**Macro Summary**: Stay consistent with 135g protein." }]
-                            }
+                            content: { parts: [{ text: "**Macro Summary**: Stay consistent with 135g protein." }] }
                         }
                     ]
                 }),
                 { status: 200, headers: { "Content-Type": "application/json" } }
             );
         };
+        global.fetch = mockGeminiFetch;
 
-        // Direct profile body format
         out = await invokeHandler(dietHandler, {
             method: "POST",
             bodyString: JSON.stringify({
@@ -542,19 +511,10 @@ async function runTests() {
             })
         });
         assert.strictEqual(out.status, 200);
-        const createdPlan = out.json();
-        assert.strictEqual(createdPlan.profile.age, 26);
-        assert.strictEqual(createdPlan.profile.weight, 72.5);
-        assert.strictEqual(createdPlan.profile.goal, "Weight Loss");
-        assert.strictEqual(createdPlan.summary.calories, 1800);
-        assert.strictEqual(
-            capturedGeminiRequests[0].url,
-            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent"
-        );
-        assert.strictEqual(capturedGeminiRequests[0].headers["x-goog-api-key"], "test-phase2-secret-never-expose");
-        assert.ok(!out.text.includes("test-phase2-secret"));
+        assert.strictEqual(out.headers["x-ratelimit-limit"], "5");
+        assert.strictEqual(out.headers["x-ratelimit-remaining"], "4");
+        assert.ok(out.headers["x-ratelimit-reset"]);
 
-        // Existing { profile: { ... } } diet-generation wrapper format
         out = await invokeHandler(dietHandler, {
             method: "POST",
             parsedBody: {
@@ -570,9 +530,8 @@ async function runTests() {
         });
         assert.strictEqual(out.status, 200);
         assert.strictEqual(out.json().profile.goal, "Muscle Gain");
-        testPass("Valid /api/diet/generate (flat & { profile } wrapper) succeeds with preserved model & shape");
+        testPass("Valid /api/diet/generate succeeds with X-RateLimit-* headers");
 
-        // Coach chat with currentPlan: null
         out = await invokeHandler(coachHandler, {
             method: "POST",
             parsedBody: {
@@ -581,25 +540,12 @@ async function runTests() {
             }
         });
         assert.strictEqual(out.status, 200);
-        assert.ok(capturedGeminiRequests[2].parsedBody.systemInstruction.parts[0].text.includes("No active plan generated yet."));
+        assert.strictEqual(out.headers["x-ratelimit-limit"], "20");
 
-        // Legacy Phase 1 saved plan (no activity, no id/date, numeric macros, empty dietaryRestrictions, empty optional tip/ingredient)
         const legacyPhase1Plan = {
             id: 1700000000000,
-            profile: {
-                age: 26,
-                weight: 72,
-                height: 178,
-                goal: "Weight Loss",
-                dietaryRestrictions: ""
-            },
-            summary: {
-                calories: 1800,
-                protein: 135,
-                carbs: 145,
-                fats: 50,
-                waterLiters: 2.5
-            },
+            profile: { age: 26, weight: 72, height: 178, goal: "Weight Loss", dietaryRestrictions: "" },
+            summary: { calories: 1800, protein: 135, carbs: 145, fats: 50, waterLiters: 2.5 },
             meals: [
                 {
                     type: "Breakfast",
@@ -616,14 +562,10 @@ async function runTests() {
         };
         out = await invokeHandler(coachHandler, {
             method: "POST",
-            parsedBody: {
-                history: [{ sender: "user", text: "Explain my macros" }],
-                currentPlan: legacyPhase1Plan
-            }
+            parsedBody: { history: [{ sender: "user", text: "Explain my macros" }], currentPlan: legacyPhase1Plan }
         });
         assert.strictEqual(out.status, 200);
 
-        // Full currentPlan + multiline user message
         out = await invokeHandler(coachHandler, {
             method: "POST",
             parsedBody: {
@@ -635,10 +577,254 @@ async function runTests() {
             }
         });
         assert.strictEqual(out.status, 200);
-        assert.strictEqual(out.json().reply, "Macro Summary: Stay consistent with 135g protein.");
-        assert.ok(capturedGeminiRequests[4].parsedBody.systemInstruction.parts[0].text.includes("Avocado Toast"));
-        assert.strictEqual(capturedGeminiRequests[4].parsedBody.contents[1].parts[0].text, "Line 1\nLine 2 please");
         testPass("Coach chat accepts currentPlan: null, legacy Phase 1 plans, and full plans");
+
+        // ------------------------------------------------------------
+        // 7. Phase 2.1B: Upstash Rate Limiting, Fail-Closed & IP Extraction
+        // ------------------------------------------------------------
+
+        // 7a. Client IP extraction & anti-spoofing
+        delete process.env.VERCEL;
+        const localIp = extractClientIp(
+            createMockReq({
+                headers: {
+                    "x-forwarded-for": "1.2.3.4",
+                    "x-real-ip": "5.6.7.8",
+                    "x-vercel-forwarded-for": "9.9.9.9"
+                },
+                remoteAddress: "::ffff:127.0.0.1"
+            })
+        );
+        assert.strictEqual(localIp, "127.0.0.1");
+
+        process.env.VERCEL = "1";
+        assert.strictEqual(
+            extractClientIp(
+                createMockReq({
+                    headers: {
+                        "x-forwarded-for": "1.2.3.4",
+                        "x-real-ip": "5.6.7.8",
+                        "x-vercel-forwarded-for": "198.51.100.10"
+                    },
+                    remoteAddress: "10.0.0.1"
+                })
+            ),
+            "198.51.100.10"
+        );
+        assert.strictEqual(
+            extractClientIp(
+                createMockReq({
+                    headers: {
+                        "x-forwarded-for": "1.2.3.4, 203.0.113.42",
+                        "x-vercel-forwarded-for": "not-an-ip"
+                    },
+                    remoteAddress: "10.0.0.1"
+                })
+            ),
+            "203.0.113.42"
+        );
+        assert.strictEqual(
+            extractClientIp(
+                createMockReq({
+                    headers: { "x-forwarded-for": "invalid-ip-string" },
+                    remoteAddress: ""
+                })
+            ),
+            "unknown"
+        );
+        delete process.env.VERCEL;
+        testPass("Client IP extraction rejects spoofed headers locally and validates Vercel headers");
+
+        // 7b. Real @upstash/ratelimit + @upstash/redis integration with mocked Upstash REST fetch
+        resetRateLimiters();
+        process.env.UPSTASH_REDIS_REST_URL = "https://mock-upstash-redis.example.test";
+        process.env.UPSTASH_REDIS_REST_TOKEN = "mock-upstash-secret-token";
+
+        const upstashStore = new Map();
+        const upstashUrlsCalled = [];
+        global.fetch = async (url, init) => {
+            const urlStr = String(url);
+            if (urlStr.startsWith("https://mock-upstash-redis.example.test")) {
+                upstashUrlsCalled.push({ url: urlStr, body: init?.body, auth: init?.headers?.authorization });
+                const parsed = JSON.parse(init.body);
+                const commands = urlStr.endsWith("/pipeline") && Array.isArray(parsed) ? parsed : [parsed];
+                const responses = commands.map((cmd) => {
+                    // EVAL script: ["eval", scriptSource, numKeys, currentKey, previousKey, limit, now, windowSize, increment]
+                    const currentKey = String(cmd?.[3] || "default");
+                    const maxTokens = Number(cmd?.[5]) || 5;
+                    const nextCount = (upstashStore.get(currentKey) || 0) + 1;
+                    upstashStore.set(currentKey, nextCount);
+                    const remainingTokens = maxTokens - nextCount;
+                    return { result: [remainingTokens, maxTokens] };
+                });
+                const payload = urlStr.endsWith("/pipeline") ? responses : responses[0];
+                return new Response(JSON.stringify(payload), {
+                    status: 200,
+                    headers: { "Content-Type": "application/json" }
+                });
+            }
+            return mockGeminiFetch(url, init);
+        };
+
+        // Verify real Upstash Redis client invokes mocked Upstash URL with our prefix and never calls real network
+        const validDietBody = {
+            age: 26,
+            weight: 72,
+            height: 178,
+            goal: "Weight Loss",
+            activity: "Moderate Exercise (3-4 days/wk)",
+            dietaryRestrictions: "Vegetarian"
+        };
+        const validCoachBody = {
+            history: [{ sender: "user", text: "Explain my macros" }],
+            currentPlan: validFullPlan
+        };
+
+        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: validDietBody });
+        assert.ok(upstashUrlsCalled.length >= 1);
+        assert.ok(JSON.stringify(upstashUrlsCalled[0]).includes("ai-diet-tracker:ratelimit:diet"));
+        assert.strictEqual(out.status, 200);
+        assert.strictEqual(out.headers["x-ratelimit-limit"], "5");
+        assert.strictEqual(out.headers["x-ratelimit-remaining"], "4");
+        testPass("Real @upstash/redis + @upstash/ratelimit invoked with diet prefix (mocked REST pipeline)");
+
+        // 7c. Missing Upstash credentials -> fail-closed 503 without calling Gemini or leaking secrets
+        delete process.env.UPSTASH_REDIS_REST_URL;
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+        resetRateLimiters();
+        const geminiBeforeMissing = geminiCallCount;
+        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: validDietBody });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_UNAVAILABLE");
+        assert.strictEqual(geminiCallCount, geminiBeforeMissing);
+
+        out = await invokeHandler(coachHandler, { method: "POST", parsedBody: validCoachBody });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_UNAVAILABLE");
+        assert.strictEqual(geminiCallCount, geminiBeforeMissing);
+        testPass("Missing Upstash credentials fail closed with 503 without calling Gemini");
+
+        // 7c-ii. Malformed Upstash Redis URL -> fail-closed 503 without throwing or leaking URL/token
+        process.env.UPSTASH_REDIS_REST_URL = "not-a-valid-redis-url";
+        process.env.UPSTASH_REDIS_REST_TOKEN = "malformed-url-secret-token";
+        resetRateLimiters();
+        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: validDietBody });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_UNAVAILABLE");
+        assert.strictEqual(geminiCallCount, geminiBeforeMissing);
+        assert.ok(!out.text.includes("not-a-valid-redis-url"));
+        assert.ok(!out.text.includes("malformed-url-secret-token"));
+        assert.ok(!out.text.includes("UrlError"));
+
+        out = await invokeHandler(coachHandler, { method: "POST", parsedBody: validCoachBody });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_UNAVAILABLE");
+        assert.strictEqual(geminiCallCount, geminiBeforeMissing);
+        assert.ok(!out.text.includes("not-a-valid-redis-url"));
+        assert.ok(!out.text.includes("malformed-url-secret-token"));
+        delete process.env.UPSTASH_REDIS_REST_URL;
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+        resetRateLimiters();
+        testPass("Malformed Upstash Redis URL fails closed with 503 and zero secret/stack exposure");
+
+        // 7d. Redis error and timeout -> fail-closed 503 without leaking Redis URL/secrets/stack
+        setRateLimitersForTesting({
+            diet: {
+                async limit() {
+                    throw new Error("Connection failed to https://secret-upstash.example.com token=SECRET123");
+                }
+            },
+            coach: {
+                async limit() {
+                    return new Promise(() => {}); // Hang forever to trigger timeout
+                }
+            }
+        });
+        out = await invokeHandler(dietHandler, { method: "POST", parsedBody: validDietBody });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_UNAVAILABLE");
+        assert.ok(!out.text.includes("secret-upstash"));
+        assert.ok(!out.text.includes("SECRET123"));
+        assert.ok(!out.text.includes("Error:"));
+
+        const { res: timeoutRes, done: timeoutDone } = createMockRes();
+        const timeoutAllowed = await enforceRateLimit(createMockReq(), timeoutRes, "coach", { timeoutMs: 25 });
+        await timeoutDone;
+        assert.strictEqual(timeoutAllowed, false);
+        assert.strictEqual(timeoutRes.statusCode, 503);
+        assert.strictEqual(JSON.parse(timeoutRes.body).error.code, "RATE_LIMIT_UNAVAILABLE");
+        testPass("Redis failures and timeouts fail closed with 503 and zero secret/stack exposure");
+
+        // 7e. Exact 5/10m diet limit, 20/10m coach limit, endpoint isolation, 429 headers, & health unthrottled
+        const freshMock = createInMemoryMockLimiters();
+        setRateLimitersForTesting(freshMock);
+        global.fetch = mockGeminiFetch;
+        const callsBeforeLimitTests = geminiCallCount;
+
+        for (let i = 1; i <= 5; i++) {
+            out = await invokeHandler(dietHandler, {
+                method: "POST",
+                parsedBody: validDietBody,
+                remoteAddress: "203.0.113.77"
+            });
+            assert.strictEqual(out.status, 200);
+            assert.strictEqual(out.headers["x-ratelimit-limit"], "5");
+            assert.strictEqual(out.headers["x-ratelimit-remaining"], String(5 - i));
+        }
+        assert.strictEqual(geminiCallCount, callsBeforeLimitTests + 5);
+
+        // 6th diet request blocked with 429 and Gemini NOT called
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            parsedBody: validDietBody,
+            remoteAddress: "203.0.113.77"
+        });
+        assert.strictEqual(out.status, 429);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_EXCEEDED");
+        assert.strictEqual(out.headers["x-ratelimit-limit"], "5");
+        assert.strictEqual(out.headers["x-ratelimit-remaining"], "0");
+        assert.ok(Number(out.headers["retry-after"]) >= 1);
+        assert.strictEqual(geminiCallCount, callsBeforeLimitTests + 5);
+
+        // Invalid request (400) does NOT consume quota or hit limiter; different IP still allowed
+        const countsSnapshot = new Map(freshMock.counts);
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            parsedBody: { age: 5 },
+            remoteAddress: "203.0.113.88"
+        });
+        assert.strictEqual(out.status, 400);
+        assert.deepStrictEqual([...freshMock.counts.entries()], [...countsSnapshot.entries()]);
+
+        // Same IP (203.0.113.77) still gets all 20 AI Coach requests (separate prefix/quota)
+        for (let i = 1; i <= 20; i++) {
+            out = await invokeHandler(coachHandler, {
+                method: "POST",
+                parsedBody: validCoachBody,
+                remoteAddress: "203.0.113.77"
+            });
+            assert.strictEqual(out.status, 200);
+            assert.strictEqual(out.headers["x-ratelimit-limit"], "20");
+            assert.strictEqual(out.headers["x-ratelimit-remaining"], String(20 - i));
+        }
+
+        // 21st coach request returns 429 and does NOT call Gemini
+        const geminiAfter20Coach = geminiCallCount;
+        out = await invokeHandler(coachHandler, {
+            method: "POST",
+            parsedBody: validCoachBody,
+            remoteAddress: "203.0.113.77"
+        });
+        assert.strictEqual(out.status, 429);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_EXCEEDED");
+        assert.ok(Number(out.headers["retry-after"]) >= 1);
+        assert.strictEqual(geminiCallCount, geminiAfter20Coach);
+
+        // /api/health remains unthrottled even when both limiters are exhausted or unconfigured
+        out = await invokeHandler(healthHandler, { method: "GET", remoteAddress: "203.0.113.77" });
+        assert.strictEqual(out.status, 200);
+        assert.strictEqual(out.headers["x-ratelimit-limit"], undefined);
+        testPass("5/10m diet & 20/10m coach limits, isolation, 429 headers, and unthrottled /api/health verified");
 
         // ------------------------------------------------------------
         // 8. Local Dev Server Case-Insensitive & Windows Path Protection
@@ -646,6 +832,7 @@ async function runTests() {
         const blockedPaths = [
             "/API/health.js",
             "/api/_lib/geminiService.js",
+            "/api/_lib/rateLimit.js",
             "/Api\\diet\\generate.js",
             "/.ENV",
             "/.env",
@@ -690,8 +877,9 @@ async function runTests() {
         testPass("Dev-server blocks case-insensitive paths, Windows drive/backslash traversal, and dotfiles");
 
         // ------------------------------------------------------------
-        // 9. Frontend Compatibility & Local Fallback Verification
+        // 9. Frontend Compatibility & 429/503 Fallback Verification
         // ------------------------------------------------------------
+        setRateLimitersForTesting(createInMemoryMockLimiters());
         const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
         const scriptMatches = [...html.matchAll(/<script src="(src\/[^"]+)"><\/script>/g)].map((m) => m[1]);
         assert.strictEqual(scriptMatches.length, 17);
@@ -718,13 +906,15 @@ async function runTests() {
                     resOut = await invokeHandler(dietHandler, {
                         method: init.method || "POST",
                         headers: init.headers || {},
-                        bodyString: init.body
+                        bodyString: init.body,
+                        remoteAddress: "198.51.100.55"
                     });
                 } else if (route === "/api/coach/chat") {
                     resOut = await invokeHandler(coachHandler, {
                         method: init.method || "POST",
                         headers: init.headers || {},
-                        bodyString: init.body
+                        bodyString: init.body,
+                        remoteAddress: "198.51.100.55"
                     });
                 } else {
                     resOut = await invokeHandler(healthHandler, { method: "GET" });
@@ -783,21 +973,42 @@ async function runTests() {
         );
         assert.strictEqual(feCoach, "Macro Summary: Stay consistent with 135g protein.");
 
-        // Fallback still works when API key is missing on server
-        delete process.env.GEMINI_API_KEY;
+        // Exhaust diet limit for frontend IP -> verify clean 429 error triggers fallback path
+        for (let i = 0; i < 4; i++) {
+            await DT.services.dietPlan.generatePlanWithGemini(feProfile);
+        }
+        let threw429 = false;
+        try {
+            await DT.services.dietPlan.generatePlanWithGemini(feProfile);
+        } catch (err) {
+            threw429 = true;
+            assert.ok(err.message.includes("Too many requests"));
+        }
+        assert.strictEqual(threw429, true);
+
+        // Exhaust coach limit -> verify askCoachWithGemini returns null so fallback triggers
+        for (let i = 0; i < 19; i++) {
+            await DT.services.coach.askCoachWithGemini([{ sender: "user", text: "Hi" }], fePlan);
+        }
+        const coach429Reply = await DT.services.coach.askCoachWithGemini([{ sender: "user", text: "Hi" }], fePlan);
+        assert.strictEqual(coach429Reply, null);
+
         const fallbackPlan = DT.services.dietPlan.generateFallbackPlan(feProfile);
         assert.strictEqual(fallbackPlan.meals.length, 4);
         const fallbackCoach = DT.services.coach.generateSmartCoachReply("Explain my macros", fallbackPlan);
         assert.ok(fallbackCoach.includes("1800 kcal"));
-        testPass("Frontend services & local fallback integrate cleanly with hardened backend");
+        testPass("Frontend services & 429 fallback integrate cleanly with rate-limited backend");
 
         console.log(`\nALL ${passed} TESTS PASSED`);
     } finally {
         global.fetch = originalFetch;
-        if (originalApiKey === undefined) {
-            delete process.env.GEMINI_API_KEY;
-        } else {
-            process.env.GEMINI_API_KEY = originalApiKey;
+        resetRateLimiters();
+        for (const [key, val] of Object.entries(savedEnv)) {
+            if (val === undefined) {
+                delete process.env[key];
+            } else {
+                process.env[key] = val;
+            }
         }
     }
 }

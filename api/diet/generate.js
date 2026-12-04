@@ -6,6 +6,7 @@ const {
     sendError
 } = require("../_lib/http");
 const { validateDietProfile } = require("../_lib/validation");
+const { enforceRateLimit } = require("../_lib/rateLimit");
 const { generateDietPlan, GeminiServiceError } = require("../_lib/geminiService");
 
 module.exports = async function handler(req, res) {
@@ -28,6 +29,10 @@ module.exports = async function handler(req, res) {
     const validation = validateDietProfile(body);
     if (!validation.valid) {
         sendError(res, 400, validation.message, "VALIDATION_ERROR");
+        return;
+    }
+
+    if (!(await enforceRateLimit(req, res, "diet"))) {
         return;
     }
 

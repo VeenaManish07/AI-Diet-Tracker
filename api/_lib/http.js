@@ -329,6 +329,7 @@ function readJsonBody(req) {
 module.exports = {
     MAX_BODY_BYTES,
     measurePreParsedJsonBytes,
+    getHeaderValue,
     sendJson,
     sendError,
     enforceMethod,
