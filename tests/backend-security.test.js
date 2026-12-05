@@ -872,8 +872,10 @@ async function runTests() {
 
         const allowedRoot = await invokeStatic("/");
         assert.strictEqual(allowedRoot.status, 200);
+        assert.strictEqual(allowedRoot.headers["cache-control"], "no-store");
         const allowedSrc = await invokeStatic("/src/App.js");
         assert.strictEqual(allowedSrc.status, 200);
+        assert.strictEqual(allowedSrc.headers["cache-control"], "no-store");
         testPass("Dev-server blocks case-insensitive paths, Windows drive/backslash traversal, and dotfiles");
 
         // ------------------------------------------------------------
@@ -1102,6 +1104,56 @@ async function runTests() {
         assert.ok(fallbackCoach.includes("1800 kcal"));
         clearTimeout(hookRefs[1]?.current);
         testPass("Frontend blocks fallback on 429 & 503 RATE_LIMIT_UNAVAILABLE while preserving 200 & Gemini fallback");
+
+        // (e) End-to-end HTTP 502 GEMINI_UPSTREAM_ERROR (Gemini returns HTTP 401) -> triggers fallback
+        process.env.GEMINI_API_KEY = "invalid-gemini-key-test";
+        setRateLimitersForTesting(createInMemoryMockLimiters());
+        global.fetch = async (url, init) => {
+            if (String(url).startsWith("https://generativelanguage.googleapis.com/")) {
+                return new Response(
+                    JSON.stringify({ error: { code: 401, message: "API key not valid." } }),
+                    { status: 401, headers: { "Content-Type": "application/json" } }
+                );
+            }
+            return mockGeminiFetch(url, init);
+        };
+
+        // Verify backend responds with 502 GEMINI_UPSTREAM_ERROR
+        const backend502 = await invokeHandler(dietHandler, {
+            method: "POST",
+            parsedBody: feProfile,
+            remoteAddress: "198.51.100.77"
+        });
+        assert.strictEqual(backend502.status, 502);
+        assert.strictEqual(backend502.json().error.code, "GEMINI_UPSTREAM_ERROR");
+
+        // Verify dietPlanService propagates status 502 and code GEMINI_UPSTREAM_ERROR
+        let propagated502 = null;
+        try {
+            await DT.services.dietPlan.generatePlanWithGemini(feProfile);
+        } catch (err) {
+            propagated502 = err;
+        }
+        assert.ok(propagated502 instanceof sandbox.Error);
+        assert.strictEqual(propagated502.status, 502);
+        assert.strictEqual(propagated502.code, "GEMINI_UPSTREAM_ERROR");
+
+        // Verify App generates & saves local fallback plan, sets notice, resets isGenerating, and switches to Plan tab
+        renderApp();
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        const fallbackCountBefore502 = fallbackCallCount;
+        const savedCountBefore502 = JSON.parse(lsStore.ai_diet_plans).length;
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, fallbackCountBefore502 + 1);
+        assert.strictEqual(JSON.parse(lsStore.ai_diet_plans).length, savedCountBefore502 + 1);
+        assert.ok(capturedProps.StatusBanner.message.includes("fallback"));
+        assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
+        assert.strictEqual(capturedProps.Header.activeTab, "plan");
+        clearTimeout(hookRefs[1]?.current);
+        testPass("End-to-end 502 GEMINI_UPSTREAM_ERROR (Gemini 401) triggers & saves local fallback");
 
         console.log(`\nALL ${passed} TESTS PASSED`);
     } finally {

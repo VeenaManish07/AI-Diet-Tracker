@@ -123,6 +123,7 @@ function serveStatic(reqPath, res) {
             }
             const ext = path.extname(resolvedPath).toLowerCase();
             res.setHeader("Content-Type", MIME_TYPES[ext] || "application/octet-stream");
+            res.setHeader("Cache-Control", "no-store");
             res.statusCode = 200;
             res.end(content);
         });
