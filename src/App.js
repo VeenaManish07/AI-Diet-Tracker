@@ -49,12 +49,24 @@
         const chatEndRef = useRef(null);
         const noticeTimeoutRef = useRef(null);
 
-        const showTemporaryNotice = (message) => {
+        const showTemporaryNotice = (message, durationMs = 3000) => {
             if (noticeTimeoutRef.current) {
                 clearTimeout(noticeTimeoutRef.current);
             }
             setStatusNotice(message);
-            noticeTimeoutRef.current = setTimeout(() => setStatusNotice(""), 3000);
+            noticeTimeoutRef.current = setTimeout(() => setStatusNotice(""), durationMs);
+        };
+
+        const formatCooldownHint = (retryAfterSeconds) => {
+            if (!Number.isFinite(retryAfterSeconds) || retryAfterSeconds <= 0) {
+                return "after a short cooldown";
+            }
+            if (retryAfterSeconds >= 60) {
+                const minutes = Math.ceil(retryAfterSeconds / 60);
+                return `in about ${minutes} minute${minutes === 1 ? "" : "s"}`;
+            }
+            const seconds = Math.ceil(retryAfterSeconds);
+            return `in about ${seconds} second${seconds === 1 ? "" : "s"}`;
         };
 
         const refreshBackendStatus = async () => {
@@ -182,6 +194,23 @@
                     return;
                 }
             } catch (err) {
+                if (err?.status === 429 || err?.code === "RATE_LIMIT_EXCEEDED") {
+                    setIsGenerating(false);
+                    const cooldownHint = formatCooldownHint(err.retryAfterSeconds);
+                    showTemporaryNotice(
+                        `Diet plan generation limit reached. Please try again ${cooldownHint}.`,
+                        6000
+                    );
+                    return;
+                }
+                if (err?.status === 503 && err?.code === "RATE_LIMIT_UNAVAILABLE") {
+                    setIsGenerating(false);
+                    showTemporaryNotice(
+                        "Diet plan service is temporarily unavailable. Please try again shortly.",
+                        6000
+                    );
+                    return;
+                }
                 console.warn("Backend diet generation unavailable. Falling back to local engine:", err);
                 setStatusNotice("Note: Live AI backend unavailable. Used local AI engine fallback.");
             }
@@ -294,48 +323,48 @@
                 "main",
                 { className: "flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-8" },
                 activeTab === "generator" &&
-                    e(DietGeneratorForm, {
-                        formData,
-                        customDietNote,
-                        isGenerating,
-                        onInputChange: handleInputChange,
-                        onCustomDietNoteChange: setCustomDietNote,
-                        onSubmit: handleGeneratePlan
-                    }),
+                e(DietGeneratorForm, {
+                    formData,
+                    customDietNote,
+                    isGenerating,
+                    onInputChange: handleInputChange,
+                    onCustomDietNoteChange: setCustomDietNote,
+                    onSubmit: handleGeneratePlan
+                }),
                 activeTab === "plan" &&
-                    e(DietPlanView, {
-                        currentPlan,
-                        onNavigate: setActiveTab
-                    }),
+                e(DietPlanView, {
+                    currentPlan,
+                    onNavigate: setActiveTab
+                }),
                 activeTab === "chat" &&
-                    e(CoachChatView, {
-                        currentPlan,
-                        chatMessages,
-                        chatInput,
-                        isChatThinking,
-                        chatEndRef,
-                        onChatInputChange: setChatInput,
-                        onSendMessage: handleSendChatMessage,
-                        onQuickPromptClick: handleQuickPromptClick,
-                        onClearChat: handleClearChat
-                    }),
+                e(CoachChatView, {
+                    currentPlan,
+                    chatMessages,
+                    chatInput,
+                    isChatThinking,
+                    chatEndRef,
+                    onChatInputChange: setChatInput,
+                    onSendMessage: handleSendChatMessage,
+                    onQuickPromptClick: handleQuickPromptClick,
+                    onClearChat: handleClearChat
+                }),
                 activeTab === "grocery" &&
-                    e(GroceryListView, {
-                        currentPlan,
-                        categorizedGroceries,
-                        groceryChecked,
-                        selectedGroceryCount,
-                        onToggleItem: toggleGroceryItem,
-                        onDownloadPDF: handleDownloadGroceryPDF,
-                        onGoToGenerator: () => setActiveTab("generator")
-                    }),
+                e(GroceryListView, {
+                    currentPlan,
+                    categorizedGroceries,
+                    groceryChecked,
+                    selectedGroceryCount,
+                    onToggleItem: toggleGroceryItem,
+                    onDownloadPDF: handleDownloadGroceryPDF,
+                    onGoToGenerator: () => setActiveTab("generator")
+                }),
                 activeTab === "history" &&
-                    e(PlanHistoryView, {
-                        savedPlans,
-                        currentPlan,
-                        onSelectPlan: handleSelectPlanFromHistory,
-                        onDeletePlan: handleDeletePlan
-                    })
+                e(PlanHistoryView, {
+                    savedPlans,
+                    currentPlan,
+                    onSelectPlan: handleSelectPlanFromHistory,
+                    onDeletePlan: handleDeletePlan
+                })
             ),
             e(ApiKeyModal, {
                 isOpen: showStatusModal,

@@ -736,7 +736,7 @@ async function runTests() {
             },
             coach: {
                 async limit() {
-                    return new Promise(() => {}); // Hang forever to trigger timeout
+                    return new Promise(() => { }); // Hang forever to trigger timeout
                 }
             }
         });
@@ -885,9 +885,16 @@ async function runTests() {
         assert.strictEqual(scriptMatches.length, 17);
 
         const lsStore = {};
+        let hookIdx = 0;
+        let refIdx = 0;
+        const hookStates = [];
+        const hookRefs = [];
+        const capturedProps = {};
+        let appIp = "198.51.100.55";
+
         const sandbox = {
             console,
-            setTimeout,
+            setTimeout: (fn, ms) => setTimeout(fn, ms === 1000 ? 10 : ms),
             clearTimeout,
             Date,
             Math,
@@ -907,21 +914,21 @@ async function runTests() {
                         method: init.method || "POST",
                         headers: init.headers || {},
                         bodyString: init.body,
-                        remoteAddress: "198.51.100.55"
+                        remoteAddress: appIp
                     });
                 } else if (route === "/api/coach/chat") {
                     resOut = await invokeHandler(coachHandler, {
                         method: init.method || "POST",
                         headers: init.headers || {},
                         bodyString: init.body,
-                        remoteAddress: "198.51.100.55"
+                        remoteAddress: appIp
                     });
                 } else {
                     resOut = await invokeHandler(healthHandler, { method: "GET" });
                 }
                 return new Response(resOut.text, {
                     status: resOut.status,
-                    headers: { "Content-Type": "application/json" }
+                    headers: { "Content-Type": "application/json", ...resOut.headers }
                 });
             },
             localStorage: {
@@ -935,18 +942,38 @@ async function runTests() {
             },
             document: {
                 getElementById: () => ({}),
-                createElement: () => ({ setAttribute: () => {}, style: {} })
+                createElement: () => ({ setAttribute: () => { }, style: {} })
             },
             React: {
-                createElement: (...args) => ({ $$el: args }),
-                useState: (init) => [typeof init === "function" ? init() : init, () => {}],
-                useEffect: () => {},
-                useRef: (v) => ({ current: v }),
+                createElement: (type, props, ...children) => {
+                    if (typeof type === "function") {
+                        capturedProps[type.name || "anon"] = props || {};
+                    }
+                    return { $$el: [type, props, ...children] };
+                },
+                useState: (init) => {
+                    const idx = hookIdx++;
+                    if (!(idx in hookStates)) {
+                        hookStates[idx] = typeof init === "function" ? init() : init;
+                    }
+                    const setter = (next) => {
+                        hookStates[idx] = typeof next === "function" ? next(hookStates[idx]) : next;
+                    };
+                    return [hookStates[idx], setter];
+                },
+                useEffect: () => { },
+                useRef: (v) => {
+                    const idx = refIdx++;
+                    if (!(idx in hookRefs)) {
+                        hookRefs[idx] = { current: v };
+                    }
+                    return hookRefs[idx];
+                },
                 Fragment: Symbol("Fragment")
             },
-            ReactDOM: { createRoot: () => ({ render: () => {} }) },
-            lucide: { createIcons: () => {} },
-            jspdf: { jsPDF: function () {} }
+            ReactDOM: { createRoot: () => ({ render: () => { } }) },
+            lucide: { createIcons: () => { } },
+            jspdf: { jsPDF: function () { } }
         };
         sandbox.window = sandbox;
         vm.createContext(sandbox);
@@ -973,31 +1000,108 @@ async function runTests() {
         );
         assert.strictEqual(feCoach, "Macro Summary: Stay consistent with 135g protein.");
 
-        // Exhaust diet limit for frontend IP -> verify clean 429 error triggers fallback path
+        // Exhaust diet limit for IP 198.51.100.55 -> verify 429 error propagates status, code, & retryAfterSeconds
         for (let i = 0; i < 4; i++) {
             await DT.services.dietPlan.generatePlanWithGemini(feProfile);
         }
-        let threw429 = false;
+        let caught429 = null;
         try {
             await DT.services.dietPlan.generatePlanWithGemini(feProfile);
         } catch (err) {
-            threw429 = true;
-            assert.ok(err.message.includes("Too many requests"));
+            caught429 = err;
         }
-        assert.strictEqual(threw429, true);
+        assert.ok(caught429 instanceof sandbox.Error);
+        assert.strictEqual(caught429.status, 429);
+        assert.strictEqual(caught429.code, "RATE_LIMIT_EXCEEDED");
+        assert.ok(Number.isFinite(caught429.retryAfterSeconds) && caught429.retryAfterSeconds >= 1);
+        assert.ok(caught429.message.includes("Too many requests"));
 
-        // Exhaust coach limit -> verify askCoachWithGemini returns null so fallback triggers
+        // Exhaust coach limit -> verify askCoachWithGemini returns null so coach fallback triggers
         for (let i = 0; i < 19; i++) {
             await DT.services.coach.askCoachWithGemini([{ sender: "user", text: "Hi" }], fePlan);
         }
         const coach429Reply = await DT.services.coach.askCoachWithGemini([{ sender: "user", text: "Hi" }], fePlan);
         assert.strictEqual(coach429Reply, null);
 
-        const fallbackPlan = DT.services.dietPlan.generateFallbackPlan(feProfile);
-        assert.strictEqual(fallbackPlan.meals.length, 4);
-        const fallbackCoach = DT.services.coach.generateSmartCoachReply("Explain my macros", fallbackPlan);
+        // Drive App.handleGeneratePlan directly for: (a) 429 no-fallback, (b) 200 success, (c) 503 fallback
+        const renderApp = () => {
+            hookIdx = 0;
+            refIdx = 0;
+            DT.App();
+        };
+
+        let fallbackCallCount = 0;
+        const originalGenerateFallback = DT.services.dietPlan.generateFallbackPlan;
+        DT.services.dietPlan.generateFallbackPlan = (profile) => {
+            fallbackCallCount += 1;
+            return originalGenerateFallback(profile);
+        };
+
+        renderApp();
+        // Populate valid form fields through DietGeneratorForm.onInputChange
+        capturedProps.DietGeneratorForm.onInputChange("age", "26");
+        capturedProps.DietGeneratorForm.onInputChange("weight", "72");
+        capturedProps.DietGeneratorForm.onInputChange("height", "178");
+        capturedProps.DietGeneratorForm.onInputChange("goal", "Weight Loss");
+        capturedProps.DietGeneratorForm.onInputChange("activity", "Moderate Exercise (3-4 days/wk)");
+        capturedProps.DietGeneratorForm.onInputChange("dietaryRestriction", "Vegetarian");
+        renderApp();
+
+        // (a) HTTP 429 on App submit -> NO fallback generated, NO localStorage save, stays on generator, shows cooldown notice
+        const savedBefore429 = lsStore.ai_diet_plans;
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, 0);
+        assert.strictEqual(lsStore.ai_diet_plans, savedBefore429);
+        assert.strictEqual(capturedProps.Header.activeTab, "generator");
+        assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
+        assert.ok(capturedProps.StatusBanner.message.includes("Diet plan generation limit reached"));
+        assert.ok(capturedProps.StatusBanner.message.includes("try again"));
+
+        // (b) Ordinary HTTP 200 on App submit (fresh IP) -> saves generated plan, switches to "plan", NO fallback
+        appIp = "198.51.100.56";
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, 0);
+        assert.strictEqual(capturedProps.Header.activeTab, "plan");
+        assert.strictEqual(JSON.parse(lsStore.ai_diet_plans).length, 1);
+
+        // (c) HTTP 503 RATE_LIMIT_UNAVAILABLE (fail-closed Redis unavailable) -> NO fallback, NO save
+        setRateLimitersForTesting(null);
+        delete process.env.UPSTASH_REDIS_REST_URL;
+        delete process.env.UPSTASH_REDIS_REST_TOKEN;
+        resetRateLimiters();
+        renderApp();
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        const savedBefore503RateLimit = lsStore.ai_diet_plans;
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, 0);
+        assert.strictEqual(lsStore.ai_diet_plans, savedBefore503RateLimit);
+        assert.strictEqual(capturedProps.Header.activeTab, "generator");
+        assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
+        assert.ok(capturedProps.StatusBanner.message.includes("temporarily unavailable"));
+
+        // (d) Genuine Gemini / backend failure (503 GEMINI_NOT_CONFIGURED) -> preserves local fallback
+        setRateLimitersForTesting(createInMemoryMockLimiters());
+        delete process.env.GEMINI_API_KEY;
+        renderApp();
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, 1);
+        assert.strictEqual(capturedProps.Header.activeTab, "plan");
+        assert.strictEqual(JSON.parse(lsStore.ai_diet_plans).length, 2);
+        assert.ok(capturedProps.StatusBanner.message.includes("fallback"));
+
+        const fallbackCoach = DT.services.coach.generateSmartCoachReply("Explain my macros", fePlan);
         assert.ok(fallbackCoach.includes("1800 kcal"));
-        testPass("Frontend services & 429 fallback integrate cleanly with rate-limited backend");
+        clearTimeout(hookRefs[1]?.current);
+        testPass("Frontend blocks fallback on 429 & 503 RATE_LIMIT_UNAVAILABLE while preserving 200 & Gemini fallback");
 
         console.log(`\nALL ${passed} TESTS PASSED`);
     } finally {

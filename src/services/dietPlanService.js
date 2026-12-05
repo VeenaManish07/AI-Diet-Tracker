@@ -45,8 +45,8 @@
                     name: isVeg
                         ? "Avocado Toast & Greek Yogurt Bowl"
                         : isKeto
-                        ? "Spinach & Mushroom Omelet with Avocado"
-                        : "Oatmeal Bowl with Berries & Scrambled Eggs",
+                            ? "Spinach & Mushroom Omelet with Avocado"
+                            : "Oatmeal Bowl with Berries & Scrambled Eggs",
                     calories: Math.round(calories * 0.25),
                     protein: isVeg ? "22g" : "30g",
                     carbs: isKeto ? "10g" : "45g",
@@ -124,15 +124,32 @@
 
         if (!response.ok) {
             let errorMessage = `API HTTP Error: ${response.status}`;
+            let errorCode = null;
             try {
                 const errPayload = await response.json();
                 if (errPayload?.error?.message) {
                     errorMessage = errPayload.error.message;
                 }
+                if (errPayload?.error?.code) {
+                    errorCode = errPayload.error.code;
+                }
             } catch {
                 // Ignore non-JSON error body
             }
-            throw new Error(errorMessage);
+
+            const error = new Error(errorMessage);
+            error.status = response.status;
+            if (errorCode) {
+                error.code = errorCode;
+            }
+
+            const rawRetryAfter = response.headers?.get?.("retry-after");
+            const parsedRetryAfter = rawRetryAfter ? Number(rawRetryAfter) : NaN;
+            if (Number.isFinite(parsedRetryAfter) && parsedRetryAfter > 0) {
+                error.retryAfterSeconds = parsedRetryAfter;
+            }
+
+            throw error;
         }
 
         const data = await response.json();
