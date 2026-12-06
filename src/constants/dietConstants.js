@@ -2,7 +2,8 @@
     const DietTracker = (global.DietTracker = global.DietTracker || {});
 
     const STORAGE_KEYS = {
-        SAVED_PLANS: "ai_diet_plans"
+        SAVED_PLANS: "ai_diet_plans",
+        IMPORT_DISMISSED: "ai_diet_import_dismissed"
     };
 
     const API_ENDPOINTS = {

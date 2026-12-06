@@ -1173,7 +1173,7 @@ async function runTests() {
         testPass("Dev-server blocks case-insensitive paths, Windows drive/backslash traversal, and dotfiles");
 
         // ------------------------------------------------------------
-        // 9. Frontend Compatibility, Auth & 401/429/503 Fallback Verification
+        // 9. Frontend Compatibility, Auth, DB Sync & 401/429/503 Fallback Verification
         // ------------------------------------------------------------
         setRateLimitersForTesting(createInMemoryMockLimiters());
         setAuthVerifierForTesting(
@@ -1187,14 +1187,17 @@ async function runTests() {
 
         const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
         const scriptMatches = [...html.matchAll(/<script src="(src\/[^"]+)"><\/script>/g)].map((m) => m[1]);
-        assert.strictEqual(scriptMatches.length, 20);
+        assert.strictEqual(scriptMatches.length, 21);
 
         const lsStore = {};
         let hookIdx = 0;
         let refIdx = 0;
+        let effectIdx = 0;
         const hookStates = [];
         const hookRefs = [];
+        const hookEffects = [];
         const capturedProps = {};
+        let capturedTree = null;
         let appIp = "198.51.100.55";
         let capturedFrontendAuthHeaders = [];
 
@@ -1204,6 +1207,171 @@ async function runTests() {
         };
         let mockAuthListener = null;
         let mockSignUpNeedsConfirm = false;
+
+        // Mock PostgreSQL + Auth state for @supabase/supabase-js browser client
+        const mockDbProfiles = new Map(); // user_id -> row
+        const mockDbPlans = new Map(); // `${user_id}::${client_id}` -> row
+        const mockDbCalls = [];
+        const mockResetCalls = [];
+        const mockUpdateUserCalls = [];
+        let mockDbDelayMs = 0;
+        let mockNextDbError = null; // { op, table, message }
+        let mockNextUpdateUserError = null;
+        let mockNextSignOutError = null;
+
+        const mockLocation = {
+            origin: "https://diet.example.test",
+            pathname: "/",
+            search: "",
+            hash: ""
+        };
+        const mockReplaceStateCalls = [];
+
+        function createMockQueryBuilder(table) {
+            const state = {
+                table,
+                op: "select",
+                filters: [],
+                orderCol: null,
+                orderAsc: true,
+                payload: null,
+                upsertOpts: null
+            };
+
+            const execute = async () => {
+                if (mockDbDelayMs > 0) {
+                    await new Promise((r) => setTimeout(r, mockDbDelayMs));
+                }
+                mockDbCalls.push({
+                    table: state.table,
+                    op: state.op,
+                    filters: [...state.filters],
+                    upsertOpts: state.upsertOpts
+                });
+
+                if (
+                    mockNextDbError &&
+                    mockNextDbError.table === state.table &&
+                    (!mockNextDbError.op || mockNextDbError.op === state.op)
+                ) {
+                    const errMsg = mockNextDbError.message || "Simulated DB error";
+                    mockNextDbError = null;
+                    return { data: null, error: { message: errMsg } };
+                }
+
+                const eqUserId = state.filters.find((f) => f.col === "user_id")?.val || null;
+                const eqClientId = state.filters.find((f) => f.col === "client_id")?.val || null;
+
+                if (state.table === "profiles") {
+                    if (state.op === "select") {
+                        const row = eqUserId ? mockDbProfiles.get(eqUserId) || null : null;
+                        return { data: row ? { ...row } : null, error: null };
+                    }
+                    if (state.op === "upsert") {
+                        const r = { ...state.payload, updated_at: new Date().toISOString() };
+                        mockDbProfiles.set(r.user_id, r);
+                        return { data: [r], error: null };
+                    }
+                }
+
+                if (state.table === "diet_plans") {
+                    if (state.op === "select") {
+                        let rows = [...mockDbPlans.values()]
+                            .filter((r) => (!eqUserId || r.user_id === eqUserId) && (!eqClientId || r.client_id === eqClientId))
+                            .map((r) => ({ ...r }));
+                        if (state.orderCol === "created_at") {
+                            rows.sort((a, b) =>
+                                state.orderAsc
+                                    ? String(a.created_at).localeCompare(String(b.created_at))
+                                    : String(b.created_at).localeCompare(String(a.created_at))
+                            );
+                        }
+                        return { data: rows, error: null };
+                    }
+                    if (state.op === "upsert") {
+                        const items = Array.isArray(state.payload) ? state.payload : [state.payload];
+                        const ignoreDuplicates = Boolean(state.upsertOpts?.ignoreDuplicates);
+                        for (const item of items) {
+                            const key = `${item.user_id}::${item.client_id}`;
+                            if (ignoreDuplicates && mockDbPlans.has(key)) {
+                                continue;
+                            }
+                            mockDbPlans.set(key, { id: `uuid-${item.client_id}`, ...item });
+                        }
+                        return { data: items, error: null };
+                    }
+                    if (state.op === "delete") {
+                        for (const [k, v] of mockDbPlans.entries()) {
+                            if ((!eqUserId || v.user_id === eqUserId) && (!eqClientId || v.client_id === eqClientId)) {
+                                mockDbPlans.delete(k);
+                            }
+                        }
+                        return { data: null, error: null };
+                    }
+                }
+
+                return { data: null, error: null };
+            };
+
+            const builder = {
+                select() {
+                    return builder;
+                },
+                eq(col, val) {
+                    state.filters.push({ col, val });
+                    return builder;
+                },
+                order(col, opts = {}) {
+                    state.orderCol = col;
+                    state.orderAsc = opts.ascending !== false;
+                    return builder;
+                },
+                upsert(payload, opts = {}) {
+                    state.op = "upsert";
+                    state.payload = payload;
+                    state.upsertOpts = opts;
+                    return builder;
+                },
+                delete() {
+                    state.op = "delete";
+                    return builder;
+                },
+                async maybeSingle() {
+                    return await execute();
+                },
+                then(resolve, reject) {
+                    return execute().then(resolve, reject);
+                }
+            };
+            return builder;
+        }
+
+        let activeUseState = (init) => {
+            const idx = hookIdx++;
+            if (!(idx in hookStates)) {
+                hookStates[idx] = typeof init === "function" ? init() : init;
+            }
+            const setter = (next) => {
+                hookStates[idx] = typeof next === "function" ? next(hookStates[idx]) : next;
+            };
+            return [hookStates[idx], setter];
+        };
+        let activeUseEffect = (fn, deps) => {
+            const idx = effectIdx++;
+            const prev = hookEffects[idx];
+            const changed =
+                !prev ||
+                !Array.isArray(deps) ||
+                deps.length !== prev.deps.length ||
+                deps.some((d, i) => d !== prev.deps[i]);
+            if (changed) {
+                if (prev && typeof prev.cleanup === "function") {
+                    prev.cleanup();
+                }
+                const cleanup = fn();
+                hookEffects[idx] = { deps: Array.isArray(deps) ? [...deps] : [], fn, cleanup };
+            }
+        };
 
         const sandbox = {
             console,
@@ -1219,6 +1387,15 @@ async function runTests() {
             Boolean,
             Error,
             Set,
+            Map,
+            location: mockLocation,
+            history: {
+                replaceState(s, t, url) {
+                    mockReplaceStateCalls.push(url);
+                    mockLocation.hash = "";
+                    mockLocation.search = "";
+                }
+            },
             fetch: async (url, init = {}) => {
                 const route = String(url);
                 const hdrs = init.headers || {};
@@ -1256,6 +1433,7 @@ async function runTests() {
             },
             supabase: {
                 createClient: () => ({
+                    from: (table) => createMockQueryBuilder(table),
                     auth: {
                         onAuthStateChange(cb) {
                             mockAuthListener = cb;
@@ -1282,9 +1460,30 @@ async function runTests() {
                             return { data: { user, session: mockClientSession }, error: null };
                         },
                         async signOut() {
+                            if (mockNextSignOutError) {
+                                const err = mockNextSignOutError;
+                                mockNextSignOutError = null;
+                                return { error: err };
+                            }
                             mockClientSession = null;
                             if (mockAuthListener) mockAuthListener("SIGNED_OUT", null);
                             return { error: null };
+                        },
+                        async resetPasswordForEmail(email, opts) {
+                            mockResetCalls.push({ email, opts });
+                            return { data: {}, error: null };
+                        },
+                        async updateUser({ password }) {
+                            mockUpdateUserCalls.push({ password });
+                            if (mockNextUpdateUserError) {
+                                const err = mockNextUpdateUserError;
+                                mockNextUpdateUserError = null;
+                                return { data: { user: null }, error: err };
+                            }
+                            return {
+                                data: { user: mockClientSession?.user || { id: "user-123", email: "user@example.com" } },
+                                error: null
+                            };
                         }
                     }
                 })
@@ -1309,17 +1508,8 @@ async function runTests() {
                     }
                     return { $$el: [type, props, ...children] };
                 },
-                useState: (init) => {
-                    const idx = hookIdx++;
-                    if (!(idx in hookStates)) {
-                        hookStates[idx] = typeof init === "function" ? init() : init;
-                    }
-                    const setter = (next) => {
-                        hookStates[idx] = typeof next === "function" ? next(hookStates[idx]) : next;
-                    };
-                    return [hookStates[idx], setter];
-                },
-                useEffect: () => { },
+                useState: (...args) => activeUseState(...args),
+                useEffect: (...args) => activeUseEffect(...args),
                 useRef: (v) => {
                     const idx = refIdx++;
                     if (!(idx in hookRefs)) {
@@ -1411,7 +1601,9 @@ async function runTests() {
         const renderApp = () => {
             hookIdx = 0;
             refIdx = 0;
-            DT.App();
+            effectIdx = 0;
+            capturedTree = DT.App();
+            return capturedTree;
         };
 
         let fallbackCallCount = 0;
@@ -1422,6 +1614,8 @@ async function runTests() {
         };
 
         renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        renderApp();
         // Populate valid form fields through DietGeneratorForm.onInputChange
         capturedProps.DietGeneratorForm.onInputChange("age", "26");
         capturedProps.DietGeneratorForm.onInputChange("weight", "72");
@@ -1431,27 +1625,37 @@ async function runTests() {
         capturedProps.DietGeneratorForm.onInputChange("dietaryRestriction", "Vegetarian");
         renderApp();
 
-        // (a) HTTP 429 on App submit -> NO fallback generated, NO localStorage save, stays on generator, shows cooldown notice
-        const savedBefore429 = lsStore.ai_diet_plans;
+        // (a) HTTP 429 on App submit -> NO fallback generated, NO cloud/local save, stays on generator, shows cooldown notice
+        const user1PlansBefore429 = [...mockDbPlans.values()].filter((r) => r.user_id === "user-123").length;
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
         assert.strictEqual(fallbackCallCount, 0);
-        assert.strictEqual(lsStore.ai_diet_plans, savedBefore429);
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-123").length, user1PlansBefore429);
         assert.strictEqual(capturedProps.Header.activeTab, "generator");
         assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
         assert.ok(capturedProps.StatusBanner.message.includes("Diet plan generation limit reached"));
         assert.ok(capturedProps.StatusBanner.message.includes("try again"));
 
-        // (b) Ordinary HTTP 200 on App submit (fresh user + IP) -> saves generated plan, switches to "plan", NO fallback
+        // (b) Ordinary HTTP 200 on App submit (fresh user + IP) -> saves generated plan to PostgreSQL, switches to "plan", NO fallback
         appIp = "198.51.100.56";
         await DT.services.auth.signIn("user2@example.com", "secret123");
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        renderApp();
+        capturedProps.DietGeneratorForm.onInputChange("age", "26");
+        capturedProps.DietGeneratorForm.onInputChange("weight", "72");
+        capturedProps.DietGeneratorForm.onInputChange("height", "178");
+        capturedProps.DietGeneratorForm.onInputChange("goal", "Weight Loss");
+        capturedProps.DietGeneratorForm.onInputChange("activity", "Moderate Exercise (3-4 days/wk)");
+        capturedProps.DietGeneratorForm.onInputChange("dietaryRestriction", "Vegetarian");
+        renderApp();
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
         assert.strictEqual(fallbackCallCount, 0);
         assert.strictEqual(capturedProps.Header.activeTab, "plan");
-        assert.strictEqual(JSON.parse(lsStore.ai_diet_plans).length, 1);
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length, 1);
 
         // (c) HTTP 503 RATE_LIMIT_UNAVAILABLE (fail-closed Redis unavailable) -> NO fallback, NO save
         setRateLimitersForTesting(null);
@@ -1461,17 +1665,17 @@ async function runTests() {
         renderApp();
         capturedProps.Header.onSelectTab("generator");
         renderApp();
-        const savedBefore503RateLimit = lsStore.ai_diet_plans;
+        const user2PlansBefore503 = [...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length;
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
         assert.strictEqual(fallbackCallCount, 0);
-        assert.strictEqual(lsStore.ai_diet_plans, savedBefore503RateLimit);
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length, user2PlansBefore503);
         assert.strictEqual(capturedProps.Header.activeTab, "generator");
         assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
         assert.ok(capturedProps.StatusBanner.message.includes("temporarily unavailable"));
 
-        // (d) Genuine Gemini / backend failure (503 GEMINI_NOT_CONFIGURED) -> preserves local fallback
+        // (d) Genuine Gemini / backend failure (503 GEMINI_NOT_CONFIGURED) -> preserves local fallback & saves to PostgreSQL
         setRateLimitersForTesting(createInMemoryMockLimiters());
         delete process.env.GEMINI_API_KEY;
         renderApp();
@@ -1480,7 +1684,7 @@ async function runTests() {
         renderApp();
         assert.strictEqual(fallbackCallCount, 1);
         assert.strictEqual(capturedProps.Header.activeTab, "plan");
-        assert.strictEqual(JSON.parse(lsStore.ai_diet_plans).length, 2);
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length, 2);
         assert.ok(capturedProps.StatusBanner.message.includes("fallback"));
 
         const fallbackCoach = DT.services.coach.generateSmartCoachReply("Explain my macros", fePlan);
@@ -1488,7 +1692,7 @@ async function runTests() {
         clearTimeout(hookRefs[1]?.current);
         testPass("Frontend blocks fallback on 429 & 503 RATE_LIMIT_UNAVAILABLE while preserving 200 & Gemini fallback");
 
-        // (e) End-to-end HTTP 502 GEMINI_UPSTREAM_ERROR (Gemini returns HTTP 401) -> triggers fallback
+        // (e) End-to-end HTTP 502 GEMINI_UPSTREAM_ERROR (Gemini returns HTTP 401) -> triggers fallback & saves to PostgreSQL
         process.env.GEMINI_API_KEY = "invalid-gemini-key-test";
         setRateLimitersForTesting(createInMemoryMockLimiters());
         global.fetch = async (url, init) => {
@@ -1521,22 +1725,25 @@ async function runTests() {
         assert.strictEqual(propagated502.status, 502);
         assert.strictEqual(propagated502.code, "GEMINI_UPSTREAM_ERROR");
 
-        // Verify App generates & saves local fallback plan, sets notice, resets isGenerating, and switches to Plan tab
+        // Verify App generates & saves fallback plan to PostgreSQL, sets notice, resets isGenerating, and switches to Plan tab
         renderApp();
         capturedProps.Header.onSelectTab("generator");
         renderApp();
         const fallbackCountBefore502 = fallbackCallCount;
-        const savedCountBefore502 = JSON.parse(lsStore.ai_diet_plans).length;
+        const savedCountBefore502 = [...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length;
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
         assert.strictEqual(fallbackCallCount, fallbackCountBefore502 + 1);
-        assert.strictEqual(JSON.parse(lsStore.ai_diet_plans).length, savedCountBefore502 + 1);
+        assert.strictEqual(
+            [...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length,
+            savedCountBefore502 + 1
+        );
         assert.ok(capturedProps.StatusBanner.message.includes("fallback"));
         assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
         assert.strictEqual(capturedProps.Header.activeTab, "plan");
         clearTimeout(hookRefs[1]?.current);
-        testPass("End-to-end 502 GEMINI_UPSTREAM_ERROR (Gemini 401) triggers & saves local fallback");
+        testPass("End-to-end 502 GEMINI_UPSTREAM_ERROR (Gemini 401) triggers & saves fallback");
 
         // (f) Frontend NEVER triggers local fallback for 401 UNAUTHORIZED or 503 AUTH_UNAVAILABLE (diet & coach)
         let coachFallbackCount = 0;
@@ -1551,13 +1758,18 @@ async function runTests() {
         renderApp();
         capturedProps.Header.onSelectTab("generator");
         renderApp();
+        capturedProps.DietGeneratorForm.onInputChange("age", "26");
+        capturedProps.DietGeneratorForm.onInputChange("weight", "72");
+        capturedProps.DietGeneratorForm.onInputChange("height", "178");
+        capturedProps.DietGeneratorForm.onInputChange("goal", "Weight Loss");
+        capturedProps.DietGeneratorForm.onInputChange("activity", "Moderate Exercise (3-4 days/wk)");
+        capturedProps.DietGeneratorForm.onInputChange("dietaryRestriction", "Vegetarian");
+        renderApp();
         const fallbackBefore401 = fallbackCallCount;
-        const savedBefore401 = lsStore.ai_diet_plans;
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
         assert.strictEqual(fallbackCallCount, fallbackBefore401);
-        assert.strictEqual(lsStore.ai_diet_plans, savedBefore401);
         assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
         assert.strictEqual(capturedProps.AuthModal.isOpen, true);
         assert.ok(capturedProps.StatusBanner.message.includes("sign in"));
@@ -1575,6 +1787,16 @@ async function runTests() {
 
         // Case f2: Signed in but Supabase Auth unavailable (503 AUTH_UNAVAILABLE) -> NO fallback on diet or coach
         await DT.services.auth.signIn("user@example.com", "secret123");
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        renderApp();
+        capturedProps.DietGeneratorForm.onInputChange("age", "26");
+        capturedProps.DietGeneratorForm.onInputChange("weight", "72");
+        capturedProps.DietGeneratorForm.onInputChange("height", "178");
+        capturedProps.DietGeneratorForm.onInputChange("goal", "Weight Loss");
+        capturedProps.DietGeneratorForm.onInputChange("activity", "Moderate Exercise (3-4 days/wk)");
+        capturedProps.DietGeneratorForm.onInputChange("dietaryRestriction", "Vegetarian");
+        renderApp();
         setAuthVerifierForTesting(null);
         delete process.env.SUPABASE_URL;
         delete process.env.SUPABASE_PUBLISHABLE_KEY;
@@ -1584,12 +1806,10 @@ async function runTests() {
         capturedProps.Header.onSelectTab("generator");
         renderApp();
         const fallbackBeforeAuth503 = fallbackCallCount;
-        const savedBeforeAuth503 = lsStore.ai_diet_plans;
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
         assert.strictEqual(fallbackCallCount, fallbackBeforeAuth503);
-        assert.strictEqual(lsStore.ai_diet_plans, savedBeforeAuth503);
         assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
         assert.ok(capturedProps.StatusBanner.message.includes("Authentication service is temporarily unavailable"));
 
@@ -1605,6 +1825,555 @@ async function runTests() {
         DT.services.coach.generateSmartCoachReply = originalCoachFallback;
         setAuthVerifierForTesting(createMockAuthVerifier());
         testPass("Frontend blocks local fallback on 401 UNAUTHORIZED & 503 AUTH_UNAVAILABLE for diet & coach");
+
+        // ------------------------------------------------------------
+        // 9B. Phase 3: Database Service, Migration, Logout Cleanup, Account Switching & Forgot Password
+        // ------------------------------------------------------------
+        process.env.SUPABASE_URL = "https://mock-project.supabase.co";
+        process.env.SUPABASE_PUBLISHABLE_KEY = "sb_publishable_mock_key_123";
+        mockDbProfiles.clear();
+        mockDbPlans.clear();
+        mockResetCalls.length = 0;
+        mockUpdateUserCalls.length = 0;
+        delete lsStore.ai_diet_plans;
+
+        // Helper to inspect buttons inside rendered React element tree
+        const findElements = (node, pred, acc = []) => {
+            if (!node || typeof node !== "object") return acc;
+            if (Array.isArray(node)) {
+                for (const child of node) findElements(child, pred, acc);
+                return acc;
+            }
+            if (node.$$el) {
+                const [type, props, ...children] = node.$$el;
+                if (pred(type, props || {}, children)) acc.push({ type, props: props || {}, children });
+                for (const child of children) findElements(child, pred, acc);
+            }
+            return acc;
+        };
+        const textOfNode = (node) => {
+            if (node === null || node === undefined || typeof node === "boolean") return "";
+            if (typeof node === "string" || typeof node === "number") return String(node);
+            if (Array.isArray(node)) return node.map(textOfNode).join(" ");
+            if (node.$$el) return node.$$el.slice(2).map(textOfNode).join(" ");
+            return "";
+        };
+
+        // 9B-1: dbService derives user_id from authenticated session (no caller userId), enforces isolation & strict mapping
+        await DT.services.auth.signOut();
+        let caughtNoSessionErr = null;
+        try {
+            await DT.services.db.listPlans();
+        } catch (err) {
+            caughtNoSessionErr = err;
+        }
+        assert.ok(caughtNoSessionErr && caughtNoSessionErr.message.includes("session"));
+
+        await DT.services.auth.signIn("user@example.com", "secret123"); // active session user-123
+        await DT.services.db.upsertProfile({
+            age: 29,
+            weight: 74,
+            height: 176,
+            goal: "Muscle Gain",
+            activity: "High Intensity (5-7 days/wk)",
+            dietaryRestriction: "Vegetarian",
+            customDietNote: "High protein"
+        });
+        const loadedUser1Profile = await DT.services.db.getProfile();
+        assert.strictEqual(loadedUser1Profile.age, "29");
+        assert.strictEqual(loadedUser1Profile.goal, "Muscle Gain");
+        assert.strictEqual(loadedUser1Profile.customDietNote, "High protein");
+
+        const savedDbPlan1 = await DT.services.db.savePlan(validFullPlan, "ai");
+        assert.strictEqual(savedDbPlan1.id, validFullPlan.id);
+        assert.ok(!("user_id" in savedDbPlan1));
+        assert.ok(!("source" in savedDbPlan1));
+        assert.ok(!("created_at" in savedDbPlan1));
+        assert.ok(!("display_date" in savedDbPlan1));
+        assert.deepStrictEqual(Object.keys(savedDbPlan1).sort(), ["date", "id", "meals", "profile", "summary", "tips"]);
+
+        // Legacy unparseable date label preserved without breaking AI Coach or replacing with today's date
+        const unparseableLegacyPlan = {
+            id: "legacy_fall_1",
+            date: "Fall 2026 Cut",
+            profile: { ...feProfile },
+            summary: { ...validFullPlan.summary },
+            meals: [...validFullPlan.meals],
+            tips: ["Stay consistent"]
+        };
+        const savedLegacyLabelPlan = await DT.services.db.savePlan(unparseableLegacyPlan, "migrated");
+        assert.strictEqual(savedLegacyLabelPlan.date, "Fall 2026 Cut");
+        assert.strictEqual(DT.utils.date.formatPlanDisplayDate(savedLegacyLabelPlan), "Fall 2026 Cut");
+
+        // Switch session to user-456 -> sees zero profile and zero plans from user-123
+        await DT.services.auth.signIn("user2@example.com", "secret123");
+        assert.strictEqual(await DT.services.db.getProfile(), null);
+        assert.strictEqual((await DT.services.db.listPlans()).length, 0);
+
+        // Mapped DB plan (including preserved legacy label plan) passes strict /api/coach/chat validateCurrentPlan
+        await DT.services.auth.signIn("user@example.com", "secret123");
+        global.fetch = mockGeminiFetch;
+        process.env.GEMINI_API_KEY = "test-phase2-secret-never-expose";
+        setAuthVerifierForTesting(
+            createMockAuthVerifier({
+                "valid-test-token": { id: "user-123", email: "user@example.com" },
+                "user2-test-token": { id: "user-456", email: "user2@example.com" }
+            })
+        );
+        setRateLimitersForTesting(createInMemoryMockLimiters());
+        const listedUser1Plans = await DT.services.db.listPlans();
+        assert.strictEqual(listedUser1Plans.length, 2);
+        const coachWithDbPlan = await invokeHandler(coachHandler, {
+            method: "POST",
+            bodyString: JSON.stringify({ history: [{ sender: "user", text: "Macros?" }], currentPlan: listedUser1Plans[0] }),
+            remoteAddress: "198.51.100.123"
+        });
+        assert.strictEqual(coachWithDbPlan.status, 200);
+
+        // Clean up user-123 plans via db.deletePlan
+        await DT.services.db.deletePlan(validFullPlan.id);
+        await DT.services.db.deletePlan(unparseableLegacyPlan.id);
+        assert.strictEqual((await DT.services.db.listPlans()).length, 0);
+
+        // 9B-2: Deferred auth callback (NO synchronous DB calls inside onAuthStateChange), token refresh no-dup, & profile prefill
+        await DT.services.auth.signOut();
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        mockDbCalls.length = 0;
+
+        // Fire SIGNED_IN directly via Supabase onAuthStateChange -> ZERO synchronous DB queries inside callback!
+        mockClientSession = { access_token: "valid-test-token", user: { id: "user-123", email: "user@example.com" } };
+        if (mockAuthListener) mockAuthListener("SIGNED_IN", mockClientSession);
+        assert.strictEqual(mockDbCalls.length, 0, "No DB queries may run synchronously inside onAuthStateChange");
+        renderApp(); // React renders and schedules deferred setTimeout(0) effect
+        assert.strictEqual(mockDbCalls.length, 0, "Deferred timer has not fired synchronously on render");
+        await new Promise((resolve) => setTimeout(resolve, 30)); // let deferred effect run
+        assert.ok(mockDbCalls.length >= 2, "Account data loaded after auth callback released");
+        renderApp();
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        assert.strictEqual(capturedProps.DietGeneratorForm.formData.age, "29", "Saved cloud profile prefilled in form");
+        assert.strictEqual(capturedProps.DietGeneratorForm.customDietNote, "High protein");
+
+        // TOKEN_REFRESHED for same user does NOT trigger duplicate DB load
+        const callsBeforeRefresh = mockDbCalls.length;
+        if (mockAuthListener) mockAuthListener("TOKEN_REFRESHED", mockClientSession);
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        assert.strictEqual(mockDbCalls.length, callsBeforeRefresh, "TOKEN_REFRESHED must not re-fetch account data");
+
+        // 9B-3: LocalStorage migration confirmation UX, failure preservation, persistent "Keep Local Only", & idempotency
+        const legacyLocalPlan = {
+            profile: { ...feProfile },
+            summary: { ...validFullPlan.summary },
+            meals: [...validFullPlan.meals],
+            tips: ["Legacy tip"]
+        };
+        const legacyPlanWithId = { ...validFullPlan, id: "plan_1733280000123" };
+        lsStore.ai_diet_plans = JSON.stringify([legacyPlanWithId, legacyLocalPlan]);
+
+        assert.strictEqual(
+            DT.services.db.deriveClientId(legacyLocalPlan),
+            DT.services.db.deriveClientId({ ...legacyLocalPlan })
+        );
+        assert.ok(DT.services.db.deriveClientId(legacyLocalPlan).startsWith("legacy_"));
+
+        await DT.services.auth.signOut();
+        renderApp();
+        await DT.services.auth.signIn("user@example.com", "secret123");
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        let tree = renderApp();
+
+        // Must NOT auto-import! Import confirmation banner must appear and localStorage remains intact
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-123").length, 0);
+        assert.ok(lsStore.ai_diet_plans);
+        const importBtns = findElements(tree, (t, p, c) => t === "button" && textOfNode({ $$el: [t, p, ...c] }).includes("Import Plans"));
+        const keepLocalBtns = findElements(tree, (t, p, c) => t === "button" && textOfNode({ $$el: [t, p, ...c] }).includes("Keep Local Only"));
+        assert.strictEqual(importBtns.length, 1);
+        assert.strictEqual(keepLocalBtns.length, 1);
+
+        // If DB import fails -> localStorage MUST remain untouched so user loses nothing
+        mockNextDbError = { table: "diet_plans", op: "upsert", message: "Simulated Supabase outage" };
+        await importBtns[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        tree = renderApp();
+        assert.ok(lsStore.ai_diet_plans, "LocalStorage must be preserved on migration failure");
+        assert.ok(capturedProps.StatusBanner.message.includes("Failed to import"));
+
+        // Retry successful import -> clears LocalStorage & loads imported plans without duplicates
+        const retryImportBtns = findElements(tree, (t, p, c) => t === "button" && textOfNode({ $$el: [t, p, ...c] }).includes("Import Plans"));
+        await retryImportBtns[0].props.onClick();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = renderApp();
+        assert.strictEqual(lsStore.ai_diet_plans, undefined, "LocalStorage cleared after successful import");
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-123").length, 2);
+
+        // Idempotent retry of same plans does NOT create duplicates
+        await DT.services.db.importLegacyPlans([legacyPlanWithId, legacyLocalPlan]);
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-123").length, 2);
+
+        // "Keep Local Only" persists across signOut/re-login refresh for user-456 WITHOUT deleting local plans
+        lsStore.ai_diet_plans = JSON.stringify([{ ...validFullPlan, id: "plan_1733280000999" }]);
+        await DT.services.auth.signOut();
+        renderApp();
+        await DT.services.auth.signIn("user2@example.com", "secret123");
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = renderApp();
+        const cancelImportBtns = findElements(tree, (t, p, c) => t === "button" && textOfNode({ $$el: [t, p, ...c] }).includes("Keep Local Only"));
+        assert.strictEqual(cancelImportBtns.length, 1);
+        cancelImportBtns[0].props.onClick();
+        tree = renderApp();
+        assert.ok(lsStore.ai_diet_plans, "Keep Local Only must preserve localStorage");
+        assert.strictEqual([...mockDbPlans.values()].filter((r) => r.user_id === "user-456").length, 0);
+
+        // Re-signing in as user2@example.com (refresh simulation) does NOT re-show import banner
+        await DT.services.auth.signOut();
+        renderApp();
+        await DT.services.auth.signIn("user2@example.com", "secret123");
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        tree = renderApp();
+        assert.strictEqual(
+            findElements(tree, (t, p, c) => t === "button" && textOfNode({ $$el: [t, p, ...c] }).includes("Import Plans")).length,
+            0,
+            "Keep Local Only choice must persist across refresh for this user"
+        );
+        delete lsStore.ai_diet_plans;
+        delete lsStore.ai_diet_import_dismissed;
+
+        // 9B-4: Logout cleanup, UI handleDeletePlan (active plan deletion), & stale async race guard
+        await DT.services.auth.signOut();
+        renderApp();
+        await DT.services.auth.signIn("user@example.com", "secret123");
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        renderApp();
+        capturedProps.Header.onSelectTab("history");
+        renderApp();
+        assert.strictEqual(capturedProps.PlanHistoryView.savedPlans.length, 2);
+        const activePlanIdBeforeDelete = capturedProps.PlanHistoryView.currentPlan.id;
+        await capturedProps.PlanHistoryView.onDeletePlan(activePlanIdBeforeDelete, { stopPropagation() { } });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        renderApp();
+        assert.strictEqual(capturedProps.PlanHistoryView.savedPlans.length, 1);
+        assert.ok(capturedProps.PlanHistoryView.currentPlan && capturedProps.PlanHistoryView.currentPlan.id !== activePlanIdBeforeDelete);
+
+        capturedProps.Header.onSelectTab("chat");
+        renderApp();
+        await capturedProps.AuthModal.onSignOut();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        renderApp();
+        assert.strictEqual(capturedProps.CoachChatView.chatMessages.length, 1);
+        assert.strictEqual(capturedProps.Header.authState.user, null);
+        capturedProps.Header.onSelectTab("history");
+        renderApp();
+        assert.strictEqual(capturedProps.PlanHistoryView.savedPlans.length, 0);
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        assert.strictEqual(capturedProps.DietGeneratorForm.formData.age, "");
+        assert.strictEqual(capturedProps.DietGeneratorForm.customDietNote, "");
+
+        // Stale async response from user-123 must NOT overwrite user-456
+        mockDbDelayMs = 60;
+        await DT.services.auth.signIn("user@example.com", "secret123"); // slow async load for user-123
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 10)); // deferred timer starts user-123 fetch
+        mockDbDelayMs = 0;
+        await DT.services.auth.signIn("user2@example.com", "secret123"); // fast load for user-456 (empty plans)
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 100)); // wait for stale user-123 response
+        renderApp();
+        capturedProps.Header.onSelectTab("history");
+        renderApp();
+        assert.strictEqual(capturedProps.PlanHistoryView.savedPlans.length, 0, "Stale user-123 load must not leak into user-456");
+
+        // 9B-5: Cloud save failure keeps UI functional with clear warning
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        capturedProps.DietGeneratorForm.onInputChange("age", "28");
+        capturedProps.DietGeneratorForm.onInputChange("weight", "70");
+        capturedProps.DietGeneratorForm.onInputChange("height", "175");
+        capturedProps.DietGeneratorForm.onInputChange("goal", "Weight Loss");
+        capturedProps.DietGeneratorForm.onInputChange("activity", "Moderate Exercise (3-4 days/wk)");
+        capturedProps.DietGeneratorForm.onInputChange("dietaryRestriction", "Vegetarian");
+        renderApp();
+        mockNextDbError = { table: "diet_plans", op: "upsert", message: "Cloud write failed" };
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(capturedProps.Header.activeTab, "plan");
+        assert.ok(capturedProps.DietPlanView.currentPlan);
+        assert.ok(capturedProps.StatusBanner.message.includes("saving to your cloud account failed"));
+
+        // 9B-6: Forgot Password, expired recovery URL with existing session, & PASSWORD_RECOVERY update (incl. signOut failure)
+        await DT.services.auth.resetPasswordForEmail("anyone@example.com");
+        assert.strictEqual(mockResetCalls.length, 1);
+        assert.strictEqual(mockResetCalls[0].email, "anyone@example.com");
+        assert.strictEqual(mockResetCalls[0].opts?.redirectTo, "https://diet.example.test");
+
+        // Expired/invalid recovery URL detection STILL surfaces authError even when another session already exists!
+        mockClientSession = { access_token: "user2-test-token", user: { id: "user-456", email: "user2@example.com" } };
+        mockLocation.hash = "#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired";
+        const recoveryErrWithExistingSession = await DT.services.auth.initAuth(() => { });
+        assert.ok(recoveryErrWithExistingSession.user, "Existing session preserved");
+        assert.ok(recoveryErrWithExistingSession.authError.includes("expired"), "Expired recovery error must NOT be suppressed");
+        assert.ok(mockReplaceStateCalls.length >= 1);
+
+        // Re-wire App listener & fire PASSWORD_RECOVERY event -> sets App modal to recovery mode
+        let observedAppState = null;
+        await DT.services.auth.initAuth((state) => {
+            observedAppState = state;
+        });
+        mockClientSession = { access_token: "recovery-tok", user: { id: "user-123", email: "user@example.com" } };
+        if (mockAuthListener) {
+            mockAuthListener("PASSWORD_RECOVERY", mockClientSession);
+        }
+        assert.strictEqual(observedAppState.isPasswordRecovery, true);
+
+        // Render AuthModal directly inside sandbox to test Forgot mode, validation, update errors, & signOut failure after update
+        const modalHookStates = [];
+        const modalHookEffects = [];
+        const origUseState = activeUseState;
+        const origUseEffect = activeUseEffect;
+        let mIdx = 0;
+        let mEffIdx = 0;
+        activeUseState = (init) => {
+            const idx = mIdx++;
+            if (!(idx in modalHookStates)) modalHookStates[idx] = typeof init === "function" ? init() : init;
+            return [modalHookStates[idx], (n) => { modalHookStates[idx] = typeof n === "function" ? n(modalHookStates[idx]) : n; }];
+        };
+        activeUseEffect = (fn, deps) => {
+            const idx = mEffIdx++;
+            const prev = modalHookEffects[idx];
+            const changed =
+                !prev ||
+                !Array.isArray(deps) ||
+                deps.length !== prev.deps.length ||
+                deps.some((d, i) => d !== prev.deps[i]);
+            if (changed) {
+                if (prev && typeof prev.cleanup === "function") prev.cleanup();
+                const cleanup = fn();
+                modalHookEffects[idx] = { deps: Array.isArray(deps) ? [...deps] : [], fn, cleanup };
+            }
+        };
+
+        const renderAuthModal = (props) => {
+            mIdx = 0;
+            mEffIdx = 0;
+            return DT.components.AuthModal(props);
+        };
+
+        // Even with existing user, initialMode="forgot" with authError renders Reset Password form (not AccountView)
+        const existingUserExpiredProps = {
+            isOpen: true,
+            authState: {
+                checking: false,
+                configured: true,
+                user: { id: "user-456", email: "user2@example.com" },
+                authError: "This password recovery link is invalid, expired, or has already been used."
+            },
+            initialMode: "forgot",
+            onClose: () => { },
+            onResetPassword: (em) => DT.services.auth.resetPasswordForEmail(em)
+        };
+        renderAuthModal(existingUserExpiredProps);
+        const existingUserExpiredTree = renderAuthModal(existingUserExpiredProps);
+        assert.ok(textOfNode(existingUserExpiredTree).includes("Reset Password"));
+        assert.ok(textOfNode(existingUserExpiredTree).includes("expired"));
+
+        // Fresh modal for Forgot Password? button + Recovery validation & updates
+        modalHookStates.length = 0;
+        modalHookEffects.length = 0;
+        const modalTree = renderAuthModal({
+            isOpen: true,
+            authState: { checking: false, configured: true, user: null, isPasswordRecovery: false },
+            initialMode: "signin",
+            onClose: () => { },
+            onSignIn: async () => { },
+            onSignUp: async () => ({}),
+            onSignOut: async () => { },
+            onResetPassword: (em) => DT.services.auth.resetPasswordForEmail(em),
+            onUpdatePassword: async (pw) => await capturedProps.AuthModal.onUpdatePassword(pw)
+        });
+        const forgotBtns = findElements(modalTree, (t, p, c) => t === "button" && textOfNode({ $$el: [t, p, ...c] }).includes("Forgot Password?"));
+        assert.strictEqual(forgotBtns.length, 1);
+
+        const runHandleUpdatePassword = async (pw) => {
+            await DT.services.auth.updatePassword(pw);
+            try {
+                await DT.services.auth.signOut();
+            } catch {
+                return {
+                    passwordUpdated: true,
+                    signOutFailed: true,
+                    signOutWarning: "Automatic sign-out failed. Please sign out manually before signing in with another account."
+                };
+            }
+            return { passwordUpdated: true, signOutFailed: false };
+        };
+
+        const recoveryModalProps = {
+            isOpen: true,
+            authState: { checking: false, configured: true, user: { id: "user-123", email: "user@example.com" }, isPasswordRecovery: true },
+            initialMode: "recovery",
+            onClose: () => { },
+            onUpdatePassword: runHandleUpdatePassword
+        };
+        renderAuthModal(recoveryModalProps);
+        let recoveryModeTree = renderAuthModal(recoveryModalProps);
+        const pwInputs = findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password");
+        assert.strictEqual(pwInputs.length, 2);
+
+        // Short password rejected client-side
+        pwInputs[0].props.onChange({ target: { value: "short" } });
+        pwInputs[1].props.onChange({ target: { value: "short" } });
+        recoveryModeTree = renderAuthModal(recoveryModalProps);
+        await findElements(recoveryModeTree, (t) => t === "form")[0].props.onSubmit({ preventDefault() { } });
+        assert.strictEqual(mockUpdateUserCalls.length, 0, "Short password must not call updateUser");
+
+        // Mismatched confirmation rejected client-side
+        findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password")[0].props.onChange({ target: { value: "newpass123" } });
+        findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password")[1].props.onChange({ target: { value: "different123" } });
+        recoveryModeTree = renderAuthModal(recoveryModalProps);
+        await findElements(recoveryModeTree, (t) => t === "form")[0].props.onSubmit({ preventDefault() { } });
+        assert.strictEqual(mockUpdateUserCalls.length, 0, "Mismatched password must not call updateUser");
+
+        // Expired recovery session error from Supabase updateUser surfaces clear message
+        mockNextUpdateUserError = { message: "Auth session missing!" };
+        findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password")[0].props.onChange({ target: { value: "newpass123" } });
+        findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password")[1].props.onChange({ target: { value: "newpass123" } });
+        recoveryModeTree = renderAuthModal(recoveryModalProps);
+        await findElements(recoveryModeTree, (t) => t === "form")[0].props.onSubmit({ preventDefault() { } });
+        assert.strictEqual(mockUpdateUserCalls.length, 1);
+        const updateErrTree = renderAuthModal(recoveryModalProps);
+        assert.ok(textOfNode(updateErrTree).includes("expired or is no longer valid"));
+
+        // Matching >= 6 chars where updateUser succeeds but signOut fails -> STILL reports update succeeded + signOut warning!
+        mockNextSignOutError = { message: "Sign out failed" };
+        recoveryModeTree = renderAuthModal(recoveryModalProps);
+        await findElements(recoveryModeTree, (t) => t === "form")[0].props.onSubmit({ preventDefault() { } });
+        assert.strictEqual(mockUpdateUserCalls.length, 2);
+        const partialOkTree = renderAuthModal({
+            isOpen: true,
+            authState: { checking: false, configured: true, user: { id: "user-123", email: "user@example.com" }, isPasswordRecovery: false },
+            initialMode: "recovery",
+            onClose: () => { },
+            onSignOut: () => DT.services.auth.signOut()
+        });
+        assert.ok(textOfNode(partialOkTree).includes("Your password has been updated."));
+        assert.ok(textOfNode(partialOkTree).includes("Automatic sign-out failed"));
+
+        // Matching >= 6 chars where both updateUser and signOut succeed -> returns to Sign In with success message
+        modalHookStates.length = 0;
+        modalHookEffects.length = 0;
+        renderAuthModal(recoveryModalProps);
+        recoveryModeTree = renderAuthModal(recoveryModalProps);
+        findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password")[0].props.onChange({ target: { value: "finalpass123" } });
+        findElements(recoveryModeTree, (t, p) => t === "input" && p.type === "password")[1].props.onChange({ target: { value: "finalpass123" } });
+        recoveryModeTree = renderAuthModal(recoveryModalProps);
+        await findElements(recoveryModeTree, (t) => t === "form")[0].props.onSubmit({ preventDefault() { } });
+        assert.strictEqual(mockUpdateUserCalls.length, 3);
+        assert.strictEqual(mockUpdateUserCalls[2].password, "finalpass123");
+        const postUpdateTree = renderAuthModal({
+            isOpen: true,
+            authState: { checking: false, configured: true, user: null, isPasswordRecovery: false },
+            initialMode: "recovery",
+            onClose: () => { }
+        });
+        assert.ok(textOfNode(postUpdateTree).includes("Sign In"));
+        assert.ok(textOfNode(postUpdateTree).includes("Please sign in with your new password"));
+
+        // App-level regression tests for stale authError cleanup & updatePassword + signOut failure
+        activeUseState = origUseState;
+        activeUseEffect = origUseEffect;
+
+        // Mount fresh App instance with expired recovery URL + existing session -> onClose clears authError
+        mockClientSession = { access_token: "user2-test-token", user: { id: "user-456", email: "user2@example.com" } };
+        mockLocation.hash = "#error=access_denied&error_code=otp_expired&error_description=Email+link+is+invalid+or+has+expired";
+        hookStates.length = 0;
+        hookRefs.length = 0;
+        for (const eff of hookEffects) {
+            if (eff && typeof eff.cleanup === "function") eff.cleanup();
+        }
+        hookEffects.length = 0;
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 30));
+        renderApp();
+        assert.strictEqual(capturedProps.AuthModal.isOpen, true);
+        assert.strictEqual(capturedProps.AuthModal.initialMode, "forgot");
+        assert.ok(capturedProps.AuthModal.authState.authError.includes("expired"));
+
+        capturedProps.AuthModal.onClose();
+        renderApp();
+        assert.strictEqual(capturedProps.AuthModal.isOpen, false);
+        assert.strictEqual(capturedProps.AuthModal.authState.authError, null);
+
+        capturedProps.Header.onOpenAuthModal();
+        renderApp();
+        assert.strictEqual(capturedProps.AuthModal.isOpen, true);
+        assert.strictEqual(capturedProps.AuthModal.initialMode, "signin");
+        assert.strictEqual(capturedProps.AuthModal.authState.authError, null);
+
+        // Switch hook delegates to AuthModal to verify rendered modal has ZERO stale recovery error
+        activeUseState = (init) => {
+            const idx = mIdx++;
+            if (!(idx in modalHookStates)) modalHookStates[idx] = typeof init === "function" ? init() : init;
+            return [modalHookStates[idx], (n) => { modalHookStates[idx] = typeof n === "function" ? n(modalHookStates[idx]) : n; }];
+        };
+        activeUseEffect = (fn, deps) => {
+            const idx = mEffIdx++;
+            const prev = modalHookEffects[idx];
+            const changed =
+                !prev ||
+                !Array.isArray(deps) ||
+                deps.length !== prev.deps.length ||
+                deps.some((d, i) => d !== prev.deps[i]);
+            if (changed) {
+                if (prev && typeof prev.cleanup === "function") prev.cleanup();
+                const cleanup = fn();
+                modalHookEffects[idx] = { deps: Array.isArray(deps) ? [...deps] : [], fn, cleanup };
+            }
+        };
+        modalHookStates.length = 0;
+        modalHookEffects.length = 0;
+        renderAuthModal(capturedProps.AuthModal);
+        const reopenedModalTree = renderAuthModal(capturedProps.AuthModal);
+        assert.ok(!textOfNode(reopenedModalTree).includes("expired"), "Reopened modal must not show stale recovery error");
+        activeUseState = origUseState;
+        activeUseEffect = origUseEffect;
+
+        // App-level PASSWORD_RECOVERY -> updateUser succeeds, signOut fails -> keeps authenticated user, shows warning, loads user data, manual signOut still works
+        mockClientSession = { access_token: "recovery-tok", user: { id: "user-123", email: "user@example.com" } };
+        if (mockAuthListener) mockAuthListener("PASSWORD_RECOVERY", mockClientSession);
+        renderApp();
+        assert.strictEqual(capturedProps.AuthModal.initialMode, "recovery");
+        assert.strictEqual(capturedProps.AuthModal.authState.isPasswordRecovery, true);
+
+        mockNextSignOutError = { message: "Sign out failed" };
+        const appUpdateRes = await capturedProps.AuthModal.onUpdatePassword("recoveredpass123");
+        assert.strictEqual(appUpdateRes.passwordUpdated, true);
+        assert.strictEqual(appUpdateRes.signOutFailed, true);
+        renderApp();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(capturedProps.AuthModal.authState.isPasswordRecovery, false);
+        assert.strictEqual(capturedProps.AuthModal.authState.user.id, "user-123");
+        assert.ok(capturedProps.StatusBanner.message.includes("automatic sign-out failed"));
+        capturedProps.Header.onSelectTab("history");
+        renderApp();
+        assert.strictEqual(capturedProps.PlanHistoryView.savedPlans.length, 1, "Authenticated user-123 data loads after recovery if session remains active");
+
+        // Manual sign-out succeeds cleanly afterward
+        await capturedProps.AuthModal.onSignOut();
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        renderApp();
+        assert.strictEqual(capturedProps.AuthModal.authState.user, null);
+        assert.strictEqual(capturedProps.PlanHistoryView.savedPlans.length, 0);
+
+        clearTimeout(hookRefs[1]?.current);
+        testPass("Phase 3 repair: deferred auth callback, session userId, legacy dates, recovery errors & persistent import dismissal verified");
 
         // ------------------------------------------------------------
         // 10. Phase 2.2: Local Timezone Date Formatting & View Rendering
