@@ -9,12 +9,16 @@ const ROUTE_CONFIG = {
     diet: {
         maxRequests: 5,
         window: "10 m",
-        prefix: "ai-diet-tracker:ratelimit:diet"
+        prefix: "ai-diet-tracker:ratelimit:diet",
+        ipMaxRequests: 15,
+        ipPrefix: "ai-diet-tracker:ratelimit:diet:ip"
     },
     coach: {
         maxRequests: 20,
         window: "10 m",
-        prefix: "ai-diet-tracker:ratelimit:coach"
+        prefix: "ai-diet-tracker:ratelimit:coach",
+        ipMaxRequests: 60,
+        ipPrefix: "ai-diet-tracker:ratelimit:coach:ip"
     }
 };
 
@@ -121,6 +125,16 @@ function getLimiters() {
                 redis,
                 limiter: Ratelimit.slidingWindow(ROUTE_CONFIG.coach.maxRequests, ROUTE_CONFIG.coach.window),
                 prefix: ROUTE_CONFIG.coach.prefix
+            }),
+            dietIp: new Ratelimit({
+                redis,
+                limiter: Ratelimit.slidingWindow(ROUTE_CONFIG.diet.ipMaxRequests, ROUTE_CONFIG.diet.window),
+                prefix: ROUTE_CONFIG.diet.ipPrefix
+            }),
+            coachIp: new Ratelimit({
+                redis,
+                limiter: Ratelimit.slidingWindow(ROUTE_CONFIG.coach.ipMaxRequests, ROUTE_CONFIG.coach.window),
+                prefix: ROUTE_CONFIG.coach.ipPrefix
             })
         };
 
@@ -177,7 +191,8 @@ async function enforceRateLimit(req, res, routeKey, options = {}) {
     }
 
     const clientIp = extractClientIp(req);
-    const identifier = `${routeKey}:${clientIp}`;
+    const userId = typeof options.userId === "string" && options.userId.trim() ? options.userId.trim() : null;
+    const identifier = userId ? `${routeKey}:user:${userId}` : `${routeKey}:${clientIp}`;
     const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : RATE_LIMIT_TIMEOUT_MS;
 
     let result;
@@ -205,6 +220,35 @@ async function enforceRateLimit(req, res, routeKey, options = {}) {
         res.setHeader("Retry-After", String(retryAfterSeconds));
         sendError(res, 429, "Too many requests. Please try again later.", "RATE_LIMIT_EXCEEDED");
         return false;
+    }
+
+    const ipLimiter = userId ? limiters[`${routeKey}Ip`] : null;
+    if (ipLimiter) {
+        let ipResult;
+        try {
+            ipResult = await runWithTimeout(ipLimiter.limit(`${routeKey}:ip:${clientIp}`), timeoutMs);
+            if (ipResult && ipResult.pending && typeof ipResult.pending.catch === "function") {
+                ipResult.pending.catch(() => {});
+            }
+        } catch {
+            sendError(res, 503, "Rate limiting service is temporarily unavailable.", "RATE_LIMIT_UNAVAILABLE");
+            return false;
+        }
+
+        if (!ipResult || typeof ipResult.success !== "boolean") {
+            sendError(res, 503, "Rate limiting service is temporarily unavailable.", "RATE_LIMIT_UNAVAILABLE");
+            return false;
+        }
+
+        if (!ipResult.success) {
+            setRateLimitHeaders(res, ipResult);
+            const retryAfterSeconds = Number.isFinite(ipResult.reset)
+                ? Math.max(1, Math.ceil((ipResult.reset - Date.now()) / 1000))
+                : 60;
+            res.setHeader("Retry-After", String(retryAfterSeconds));
+            sendError(res, 429, "Too many requests. Please try again later.", "RATE_LIMIT_EXCEEDED");
+            return false;
+        }
     }
 
     return true;

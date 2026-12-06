@@ -5,12 +5,13 @@
 
     const DietTracker = (global.DietTracker = global.DietTracker || {});
     const { DEFAULT_FORM_DATA, INITIAL_CHAT_MESSAGE } = DietTracker.constants;
-    const { storage, dietPlan, coach } = DietTracker.services;
+    const { storage, auth, dietPlan, coach } = DietTracker.services;
     const { grocery, pdf } = DietTracker.utils;
     const {
         Header,
         StatusBanner,
         ApiKeyModal,
+        AuthModal,
         DietGeneratorForm,
         DietPlanView,
         CoachChatView,
@@ -28,6 +29,16 @@
             geminiConfigured: false
         });
         const [showStatusModal, setShowStatusModal] = useState(false);
+
+        // Supabase Auth State
+        const [authState, setAuthState] = useState({
+            checking: true,
+            configured: false,
+            user: null,
+            session: null
+        });
+        const [showAuthModal, setShowAuthModal] = useState(false);
+        const [authModalMode, setAuthModalMode] = useState("signin");
 
         // Fluid Form Input State
         const [formData, setFormData] = useState(DEFAULT_FORM_DATA);
@@ -90,6 +101,9 @@
         useEffect(() => {
             storage.clearLegacyApiKey();
             refreshBackendStatus();
+            if (auth && typeof auth.initAuth === "function") {
+                auth.initAuth((nextAuthState) => setAuthState(nextAuthState));
+            }
 
             try {
                 const parsed = storage.getSavedPlans();
@@ -121,6 +135,29 @@
         const handleOpenStatusModal = () => {
             setShowStatusModal(true);
             refreshBackendStatus();
+        };
+
+        const handleOpenAuthModal = () => {
+            setAuthModalMode("signin");
+            setShowAuthModal(true);
+        };
+
+        const handleSignIn = async (email, password) => {
+            await auth.signIn(email, password);
+            showTemporaryNotice("Signed in successfully!");
+        };
+
+        const handleSignUp = async (email, password) => {
+            const result = await auth.signUp(email, password);
+            if (!result.needsEmailConfirmation) {
+                showTemporaryNotice("Account created and signed in!");
+            }
+            return result;
+        };
+
+        const handleSignOut = async () => {
+            await auth.signOut();
+            showTemporaryNotice("Signed out.");
         };
 
         const handleInputChange = (field, value) => {
@@ -194,6 +231,21 @@
                     return;
                 }
             } catch (err) {
+                if (err?.status === 401 || err?.code === "UNAUTHORIZED") {
+                    setIsGenerating(false);
+                    setAuthModalMode("signin");
+                    setShowAuthModal(true);
+                    showTemporaryNotice("Please sign in to generate an AI diet plan.", 5000);
+                    return;
+                }
+                if (err?.code === "AUTH_UNAVAILABLE") {
+                    setIsGenerating(false);
+                    showTemporaryNotice(
+                        "Authentication service is temporarily unavailable. Please try again shortly.",
+                        6000
+                    );
+                    return;
+                }
                 if (err?.status === 429 || err?.code === "RATE_LIMIT_EXCEEDED") {
                     setIsGenerating(false);
                     const cooldownHint = formatCooldownHint(err.retryAfterSeconds);
@@ -238,6 +290,21 @@
                     return;
                 }
             } catch (err) {
+                if (err?.status === 401 || err?.code === "UNAUTHORIZED") {
+                    setIsChatThinking(false);
+                    setAuthModalMode("signin");
+                    setShowAuthModal(true);
+                    showTemporaryNotice("Please sign in to chat with the AI Nutrition Coach.", 5000);
+                    return;
+                }
+                if (err?.code === "AUTH_UNAVAILABLE") {
+                    setIsChatThinking(false);
+                    showTemporaryNotice(
+                        "Authentication service is temporarily unavailable. Please try again shortly.",
+                        6000
+                    );
+                    return;
+                }
                 console.warn("Backend chat unavailable. Falling back to local coach:", err);
             }
 
@@ -316,7 +383,9 @@
                 activeTab,
                 onSelectTab: setActiveTab,
                 backendStatus,
-                onOpenStatusModal: handleOpenStatusModal
+                onOpenStatusModal: handleOpenStatusModal,
+                authState,
+                onOpenAuthModal: handleOpenAuthModal
             }),
             e(StatusBanner, { message: statusNotice }),
             e(
@@ -371,6 +440,15 @@
                 backendStatus,
                 onRefreshStatus: refreshBackendStatus,
                 onClose: () => setShowStatusModal(false)
+            }),
+            e(AuthModal, {
+                isOpen: showAuthModal,
+                authState,
+                initialMode: authModalMode,
+                onClose: () => setShowAuthModal(false),
+                onSignIn: handleSignIn,
+                onSignUp: handleSignUp,
+                onSignOut: handleSignOut
             })
         );
     }

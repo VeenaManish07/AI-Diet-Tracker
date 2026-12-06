@@ -116,9 +116,17 @@
     }
 
     async function generatePlanWithGemini(profileData) {
+        const headers = { "Content-Type": "application/json" };
+        const accessToken = DietTracker.services?.auth
+            ? await DietTracker.services.auth.getAccessToken()
+            : "";
+        if (accessToken) {
+            headers.Authorization = `Bearer ${accessToken}`;
+        }
+
         const response = await fetch(API_ENDPOINTS.DIET_GENERATE, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify(profileData)
         });
 

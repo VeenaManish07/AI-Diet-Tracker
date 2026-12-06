@@ -39,6 +39,7 @@ const MIME_TYPES = {
 
 const API_ROUTES = {
     "/api/health": require("../api/health"),
+    "/api/auth/config": require("../api/auth/config"),
     "/api/diet/generate": require("../api/diet/generate"),
     "/api/coach/chat": require("../api/coach/chat")
 };

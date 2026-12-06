@@ -7,6 +7,7 @@
 
     const API_ENDPOINTS = {
         HEALTH: "/api/health",
+        AUTH_CONFIG: "/api/auth/config",
         DIET_GENERATE: "/api/diet/generate",
         COACH_CHAT: "/api/coach/chat"
     };

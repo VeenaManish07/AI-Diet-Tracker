@@ -5,9 +5,10 @@
     const { NAV_TABS } = DietTracker.constants;
     const { Icon } = DietTracker.components;
 
-    function Header({ activeTab, onSelectTab, backendStatus, onOpenStatusModal }) {
+    function Header({ activeTab, onSelectTab, backendStatus, onOpenStatusModal, authState, onOpenAuthModal }) {
         const isAiReady = Boolean(backendStatus && backendStatus.geminiConfigured);
         const isChecking = Boolean(backendStatus && backendStatus.checking);
+        const currentUser = authState?.user || null;
 
         const badgeClass = isChecking
             ? "bg-slate-50 border-slate-300 text-slate-700 hover:bg-slate-100"
@@ -16,6 +17,16 @@
             : "bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100";
 
         const badgeLabel = isChecking ? "Checking AI" : isAiReady ? "AI Ready" : "Local Mode";
+
+        const authBadgeClass = currentUser
+            ? "bg-emerald-50 border-emerald-300 text-emerald-800 hover:bg-emerald-100"
+            : "bg-slate-900 border-slate-900 text-white hover:bg-slate-800";
+
+        const authBadgeLabel = currentUser
+            ? currentUser.email
+                ? currentUser.email.split("@")[0].slice(0, 14)
+                : "Account"
+            : "Sign In";
 
         return e(
             "header",
@@ -75,6 +86,18 @@
                         },
                         e(Icon, { name: "server", size: 16 }),
                         e("span", { className: "hidden lg:inline" }, badgeLabel)
+                    ),
+                    e(
+                        "button",
+                        {
+                            onClick: onOpenAuthModal,
+                            className: `px-2.5 py-2 rounded-xl text-xs font-bold transition flex items-center space-x-1.5 border ${authBadgeClass}`,
+                            title: currentUser
+                                ? `Signed in as ${currentUser.email || "authenticated user"}`
+                                : "Sign In or Create Account"
+                        },
+                        e(Icon, { name: currentUser ? "user-check" : "log-in", size: 15 }),
+                        e("span", { className: "hidden sm:inline" }, authBadgeLabel)
                     )
                 )
             )

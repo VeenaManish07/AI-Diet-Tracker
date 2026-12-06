@@ -7,8 +7,15 @@ const vm = require("vm");
 const ROOT = path.resolve(__dirname, "..");
 
 const healthHandler = require(path.join(ROOT, "api/health.js"));
+const authConfigHandler = require(path.join(ROOT, "api/auth/config.js"));
 const dietHandler = require(path.join(ROOT, "api/diet/generate.js"));
 const coachHandler = require(path.join(ROOT, "api/coach/chat.js"));
+const {
+    requireAuth,
+    extractBearerToken,
+    setAuthVerifierForTesting,
+    resetAuthVerifier
+} = require(path.join(ROOT, "api/_lib/auth.js"));
 const { MAX_BODY_BYTES, measurePreParsedJsonBytes } = require(path.join(ROOT, "api/_lib/http.js"));
 const {
     ROUTE_CONFIG,
@@ -22,6 +29,7 @@ const { serveStatic } = require(path.join(ROOT, "scripts/dev-server.js"));
 function createMockReq({
     method = "GET",
     headers = { "content-type": "application/json" },
+    authToken = "valid-test-token",
     bodyString = null,
     bodyChunks = null,
     parsedBody = undefined,
@@ -29,7 +37,14 @@ function createMockReq({
 } = {}) {
     const req = new EventEmitter();
     req.method = method;
-    req.headers = headers;
+    const mergedHeaders = { ...headers };
+    if (
+        authToken !== null &&
+        !Object.keys(mergedHeaders).some((k) => k.toLowerCase() === "authorization")
+    ) {
+        mergedHeaders.authorization = `Bearer ${authToken}`;
+    }
+    req.headers = mergedHeaders;
     req.socket = remoteAddress ? { remoteAddress } : undefined;
     if (parsedBody !== undefined) {
         req.body = parsedBody;
@@ -108,10 +123,11 @@ function createInMemoryMockLimiters() {
     const counts = new Map();
     const resetAt = Date.now() + 600_000;
 
-    function makeLimiter(routeKey, limit) {
+    function makeLimiter(routeKey, limit, prefixOverride = null) {
+        const prefix = prefixOverride || ROUTE_CONFIG[routeKey].prefix;
         return {
             async limit(identifier) {
-                const key = `${ROUTE_CONFIG[routeKey].prefix}:${identifier}`;
+                const key = `${prefix}:${identifier}`;
                 const used = (counts.get(key) || 0) + 1;
                 counts.set(key, used);
                 const remaining = Math.max(0, limit - used);
@@ -129,7 +145,23 @@ function createInMemoryMockLimiters() {
     return {
         counts,
         diet: makeLimiter("diet", ROUTE_CONFIG.diet.maxRequests),
-        coach: makeLimiter("coach", ROUTE_CONFIG.coach.maxRequests)
+        coach: makeLimiter("coach", ROUTE_CONFIG.coach.maxRequests),
+        dietIp: makeLimiter("diet", ROUTE_CONFIG.diet.ipMaxRequests, ROUTE_CONFIG.diet.ipPrefix),
+        coachIp: makeLimiter("coach", ROUTE_CONFIG.coach.ipMaxRequests, ROUTE_CONFIG.coach.ipPrefix)
+    };
+}
+
+function createMockAuthVerifier(usersByToken = { "valid-test-token": { id: "user-123", email: "user@example.com" } }) {
+    return {
+        async verifyToken(token) {
+            if (Object.prototype.hasOwnProperty.call(usersByToken, token)) {
+                const user = usersByToken[token];
+                return user
+                    ? { data: { user }, error: null }
+                    : { data: { user: null }, error: { message: "Invalid JWT", status: 401 } };
+            }
+            return { data: { user: null }, error: { message: "Invalid JWT", status: 401 } };
+        }
     };
 }
 
@@ -141,6 +173,8 @@ async function runTests() {
         UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
         KV_REST_API_URL: process.env.KV_REST_API_URL,
         KV_REST_API_TOKEN: process.env.KV_REST_API_TOKEN,
+        SUPABASE_URL: process.env.SUPABASE_URL,
+        SUPABASE_PUBLISHABLE_KEY: process.env.SUPABASE_PUBLISHABLE_KEY,
         VERCEL: process.env.VERCEL,
         TZ: process.env.TZ
     };
@@ -152,17 +186,21 @@ async function runTests() {
     }
 
     try {
-        // Isolate environment so tests never read real secrets or call real Upstash
+        // Isolate environment so tests never read real secrets or call real Upstash/Supabase
         delete process.env.GEMINI_API_KEY;
         delete process.env.UPSTASH_REDIS_REST_URL;
         delete process.env.UPSTASH_REDIS_REST_TOKEN;
         delete process.env.KV_REST_API_URL;
         delete process.env.KV_REST_API_TOKEN;
+        delete process.env.SUPABASE_URL;
+        delete process.env.SUPABASE_PUBLISHABLE_KEY;
         delete process.env.VERCEL;
         resetRateLimiters();
+        resetAuthVerifier();
 
-        // Install mocked rate limiters for Phase 1 & Phase 2.1A validation tests
+        // Install mocked rate limiters and mock Supabase verifier for Phase 1 & Phase 2 tests
         setRateLimitersForTesting(createInMemoryMockLimiters());
+        setAuthVerifierForTesting(createMockAuthVerifier());
 
         // ------------------------------------------------------------
         // 1. Health endpoint & Method Enforcement
@@ -821,11 +859,266 @@ async function runTests() {
         assert.ok(Number(out.headers["retry-after"]) >= 1);
         assert.strictEqual(geminiCallCount, geminiAfter20Coach);
 
-        // /api/health remains unthrottled even when both limiters are exhausted or unconfigured
-        out = await invokeHandler(healthHandler, { method: "GET", remoteAddress: "203.0.113.77" });
+        // /api/health & /api/auth/config remain unthrottled without auth even when limiters are exhausted
+        out = await invokeHandler(healthHandler, {
+            method: "GET",
+            authToken: null,
+            remoteAddress: "203.0.113.77"
+        });
         assert.strictEqual(out.status, 200);
         assert.strictEqual(out.headers["x-ratelimit-limit"], undefined);
-        testPass("5/10m diet & 20/10m coach limits, isolation, 429 headers, and unthrottled /api/health verified");
+
+        out = await invokeHandler(authConfigHandler, {
+            method: "GET",
+            authToken: null,
+            remoteAddress: "203.0.113.77"
+        });
+        assert.strictEqual(out.status, 200);
+        assert.strictEqual(out.headers["x-ratelimit-limit"], undefined);
+        testPass("5/10m diet & 20/10m coach limits, isolation, 429 headers, and public endpoints verified");
+
+        // ------------------------------------------------------------
+        // 7f. Phase 2.3: Supabase Auth Enforcement, Fail-Closed & Per-User/IP Rate Limiting
+        // ------------------------------------------------------------
+        // Public /api/auth/config behavior (unconfigured -> configured, POST -> 405, never leaks secrets)
+        delete process.env.SUPABASE_URL;
+        delete process.env.SUPABASE_PUBLISHABLE_KEY;
+        out = await invokeHandler(authConfigHandler, { method: "GET", authToken: null });
+        assert.strictEqual(out.status, 200);
+        assert.deepStrictEqual(out.json(), {
+            ok: true,
+            configured: false,
+            supabaseUrl: "",
+            supabasePublishableKey: ""
+        });
+
+        out = await invokeHandler(authConfigHandler, { method: "POST", authToken: null });
+        assert.strictEqual(out.status, 405);
+        assert.strictEqual(out.headers.allow, "GET");
+
+        process.env.SUPABASE_URL = "https://mock-project.supabase.co";
+        process.env.SUPABASE_PUBLISHABLE_KEY = "sb_publishable_mock_key_123";
+        out = await invokeHandler(authConfigHandler, { method: "GET", authToken: null });
+        assert.strictEqual(out.status, 200);
+        assert.deepStrictEqual(out.json(), {
+            ok: true,
+            configured: true,
+            supabaseUrl: "https://mock-project.supabase.co",
+            supabasePublishableKey: "sb_publishable_mock_key_123"
+        });
+        assert.ok(!out.text.includes("test-phase2-secret-never-expose"));
+
+        // Bearer extraction edge cases & 401 UNAUTHORIZED before rate limiting or Gemini
+        const authLimiterMock = createInMemoryMockLimiters();
+        setRateLimitersForTesting(authLimiterMock);
+        const geminiBeforeAuthChecks = geminiCallCount;
+
+        const invalidAuthHeaders = [
+            {},
+            { "content-type": "application/json", authorization: "" },
+            { "content-type": "application/json", authorization: "Basic dXNlcjpwYXNz" },
+            { "content-type": "application/json", authorization: "Bearer" },
+            { "content-type": "application/json", authorization: "Bearer   " },
+            { "content-type": "application/json", authorization: `Bearer ${"a".repeat(8200)}` }
+        ];
+        for (const handler of [dietHandler, coachHandler]) {
+            const payload = handler === dietHandler ? validDietBody : validCoachBody;
+            for (const hdrs of invalidAuthHeaders) {
+                out = await invokeHandler(handler, {
+                    method: "POST",
+                    headers: { "content-type": "application/json", ...hdrs },
+                    authToken: null,
+                    parsedBody: payload,
+                    remoteAddress: "198.51.100.200"
+                });
+                assert.strictEqual(out.status, 401);
+                assert.strictEqual(out.json().error.code, "UNAUTHORIZED");
+                assert.ok(String(out.headers["www-authenticate"] || "").startsWith("Bearer"));
+            }
+        }
+        assert.strictEqual(authLimiterMock.counts.size, 0);
+        assert.strictEqual(geminiCallCount, geminiBeforeAuthChecks);
+        assert.strictEqual(extractBearerToken({ headers: { authorization: "bearer token-abc" } }), "token-abc");
+
+        // Real @supabase/supabase-js getUser(token) server-side verification via mocked Supabase Auth fetch
+        resetAuthVerifier();
+        const forgedJwt =
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9." +
+            "eyJzdWIiOiJmb3JnZWQtdXNlciIsImV4cCI6OTk5OTk5OTk5OX0." +
+            "invalid_signature";
+        const authUserCalls = [];
+        global.fetch = async (url, init) => {
+            const urlStr = String(url);
+            if (urlStr.startsWith("https://mock-project.supabase.co/auth/v1/user")) {
+                const authHdr =
+                    init?.headers?.get?.("authorization") ||
+                    init?.headers?.authorization ||
+                    init?.headers?.Authorization ||
+                    "";
+                authUserCalls.push(authHdr);
+                if (authHdr === "Bearer valid-supabase-jwt") {
+                    return new Response(
+                        JSON.stringify({ id: "supa-user-1", email: "supa@example.com" }),
+                        { status: 200, headers: { "Content-Type": "application/json" } }
+                    );
+                }
+                if (authHdr === "Bearer trigger-supabase-500") {
+                    return new Response(
+                        JSON.stringify({ message: "Internal Auth Error" }),
+                        { status: 500, headers: { "Content-Type": "application/json" } }
+                    );
+                }
+                return new Response(
+                    JSON.stringify({ code: 403, error_code: "bad_jwt", msg: "invalid JWT" }),
+                    { status: 403, headers: { "Content-Type": "application/json" } }
+                );
+            }
+            return mockGeminiFetch(url, init);
+        };
+
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            authToken: forgedJwt,
+            parsedBody: validDietBody,
+            remoteAddress: "198.51.100.201"
+        });
+        assert.strictEqual(out.status, 401);
+        assert.strictEqual(out.json().error.code, "UNAUTHORIZED");
+        assert.ok(authUserCalls.includes(`Bearer ${forgedJwt}`));
+        assert.strictEqual(authLimiterMock.counts.size, 0);
+        assert.strictEqual(geminiCallCount, geminiBeforeAuthChecks);
+
+        out = await invokeHandler(coachHandler, {
+            method: "POST",
+            authToken: "valid-supabase-jwt",
+            parsedBody: validCoachBody,
+            remoteAddress: "198.51.100.201"
+        });
+        assert.strictEqual(out.status, 200);
+        assert.ok(authUserCalls.includes("Bearer valid-supabase-jwt"));
+
+        // Fail closed 503 AUTH_UNAVAILABLE on outage, missing config, malformed URL, and timeout
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            authToken: "trigger-supabase-500",
+            parsedBody: validDietBody,
+            remoteAddress: "198.51.100.202"
+        });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "AUTH_UNAVAILABLE");
+
+        delete process.env.SUPABASE_URL;
+        delete process.env.SUPABASE_PUBLISHABLE_KEY;
+        resetAuthVerifier();
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            authToken: "valid-supabase-jwt",
+            parsedBody: validDietBody,
+            remoteAddress: "198.51.100.202"
+        });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "AUTH_UNAVAILABLE");
+
+        process.env.SUPABASE_URL = "not-a-valid-supabase-url";
+        process.env.SUPABASE_PUBLISHABLE_KEY = "sb_publishable_secret_leak_check";
+        resetAuthVerifier();
+        out = await invokeHandler(coachHandler, {
+            method: "POST",
+            authToken: "valid-supabase-jwt",
+            parsedBody: validCoachBody,
+            remoteAddress: "198.51.100.202"
+        });
+        assert.strictEqual(out.status, 503);
+        assert.strictEqual(out.json().error.code, "AUTH_UNAVAILABLE");
+        assert.ok(!out.text.includes("not-a-valid-supabase-url"));
+        assert.ok(!out.text.includes("sb_publishable_secret_leak_check"));
+
+        setAuthVerifierForTesting({
+            async verifyToken() {
+                return new Promise(() => { }); // Never resolves -> timeout
+            }
+        });
+        const { res: authTimeoutRes, done: authTimeoutDone } = createMockRes();
+        const timeoutUser = await requireAuth(
+            createMockReq({ authToken: "valid-supabase-jwt" }),
+            authTimeoutRes,
+            { timeoutMs: 25 }
+        );
+        await authTimeoutDone;
+        assert.strictEqual(timeoutUser, null);
+        assert.strictEqual(authTimeoutRes.statusCode, 503);
+        assert.strictEqual(JSON.parse(authTimeoutRes.body).error.code, "AUTH_UNAVAILABLE");
+
+        // Per-user quota isolation + IP abuse protection from same IP
+        global.fetch = mockGeminiFetch;
+        resetAuthVerifier();
+        setAuthVerifierForTesting(
+            createMockAuthVerifier({
+                "tok-alice": { id: "user-alice", email: "alice@example.com" },
+                "tok-bob": { id: "user-bob", email: "bob@example.com" },
+                "tok-charlie": { id: "user-charlie", email: "charlie@example.com" },
+                "tok-dave": { id: "user-dave", email: "dave@example.com" }
+            })
+        );
+        const sharedIpLimiters = createInMemoryMockLimiters();
+        setRateLimitersForTesting(sharedIpLimiters);
+        const sharedNatIp = "198.51.100.250";
+
+        for (let i = 0; i < 5; i++) {
+            out = await invokeHandler(dietHandler, {
+                method: "POST",
+                authToken: "tok-alice",
+                parsedBody: validDietBody,
+                remoteAddress: sharedNatIp
+            });
+            assert.strictEqual(out.status, 200);
+        }
+        // Alice's 6th request is rate-limited
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            authToken: "tok-alice",
+            parsedBody: validDietBody,
+            remoteAddress: sharedNatIp
+        });
+        assert.strictEqual(out.status, 429);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_EXCEEDED");
+
+        // Bob on the SAME IP still has his own 5-request diet quota (5 successful requests)
+        for (let i = 0; i < 5; i++) {
+            out = await invokeHandler(dietHandler, {
+                method: "POST",
+                authToken: "tok-bob",
+                parsedBody: validDietBody,
+                remoteAddress: sharedNatIp
+            });
+            assert.strictEqual(out.status, 200);
+        }
+
+        // Charlie uses 5 requests -> total IP count on sharedNatIp reaches 15 (5 Alice + 5 Bob + 5 Charlie)
+        for (let i = 0; i < 5; i++) {
+            out = await invokeHandler(dietHandler, {
+                method: "POST",
+                authToken: "tok-charlie",
+                parsedBody: validDietBody,
+                remoteAddress: sharedNatIp
+            });
+            assert.strictEqual(out.status, 200);
+        }
+
+        // Dave's 1st request on sharedNatIp has fresh user quota, yet hits IP abuse cap (16 > 15) -> 429!
+        out = await invokeHandler(dietHandler, {
+            method: "POST",
+            authToken: "tok-dave",
+            parsedBody: validDietBody,
+            remoteAddress: sharedNatIp
+        });
+        assert.strictEqual(out.status, 429);
+        assert.strictEqual(out.json().error.code, "RATE_LIMIT_EXCEEDED");
+
+        // Restore default mock auth verifier & mock limiters for subsequent tests
+        setAuthVerifierForTesting(createMockAuthVerifier());
+        setRateLimitersForTesting(createInMemoryMockLimiters());
+        testPass("Supabase Auth (/api/auth/config, real getUser verification, 401/503 fail-closed, user+IP limits) verified");
 
         // ------------------------------------------------------------
         // 8. Local Dev Server Case-Insensitive & Windows Path Protection
@@ -880,12 +1173,21 @@ async function runTests() {
         testPass("Dev-server blocks case-insensitive paths, Windows drive/backslash traversal, and dotfiles");
 
         // ------------------------------------------------------------
-        // 9. Frontend Compatibility & 429/503 Fallback Verification
+        // 9. Frontend Compatibility, Auth & 401/429/503 Fallback Verification
         // ------------------------------------------------------------
         setRateLimitersForTesting(createInMemoryMockLimiters());
+        setAuthVerifierForTesting(
+            createMockAuthVerifier({
+                "valid-test-token": { id: "user-123", email: "user@example.com" },
+                "user2-test-token": { id: "user-456", email: "user2@example.com" }
+            })
+        );
+        process.env.SUPABASE_URL = "https://mock-project.supabase.co";
+        process.env.SUPABASE_PUBLISHABLE_KEY = "sb_publishable_mock_key_123";
+
         const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
         const scriptMatches = [...html.matchAll(/<script src="(src\/[^"]+)"><\/script>/g)].map((m) => m[1]);
-        assert.strictEqual(scriptMatches.length, 18);
+        assert.strictEqual(scriptMatches.length, 20);
 
         const lsStore = {};
         let hookIdx = 0;
@@ -894,10 +1196,18 @@ async function runTests() {
         const hookRefs = [];
         const capturedProps = {};
         let appIp = "198.51.100.55";
+        let capturedFrontendAuthHeaders = [];
+
+        let mockClientSession = {
+            access_token: "valid-test-token",
+            user: { id: "user-123", email: "user@example.com" }
+        };
+        let mockAuthListener = null;
+        let mockSignUpNeedsConfirm = false;
 
         const sandbox = {
             console,
-            setTimeout: (fn, ms) => setTimeout(fn, ms === 1000 ? 10 : ms),
+            setTimeout: (fn, ms) => setTimeout(fn, ms === 1000 || ms === 500 ? 10 : ms),
             clearTimeout,
             Date,
             Math,
@@ -911,28 +1221,73 @@ async function runTests() {
             Set,
             fetch: async (url, init = {}) => {
                 const route = String(url);
+                const hdrs = init.headers || {};
+                const authHdr = hdrs.Authorization || hdrs.authorization || "";
+                if (route === "/api/diet/generate" || route === "/api/coach/chat") {
+                    capturedFrontendAuthHeaders.push({ route, authorization: authHdr });
+                }
+
                 let resOut;
                 if (route === "/api/diet/generate") {
                     resOut = await invokeHandler(dietHandler, {
                         method: init.method || "POST",
-                        headers: init.headers || {},
+                        headers: hdrs,
+                        authToken: null,
                         bodyString: init.body,
                         remoteAddress: appIp
                     });
                 } else if (route === "/api/coach/chat") {
                     resOut = await invokeHandler(coachHandler, {
                         method: init.method || "POST",
-                        headers: init.headers || {},
+                        headers: hdrs,
+                        authToken: null,
                         bodyString: init.body,
                         remoteAddress: appIp
                     });
+                } else if (route === "/api/auth/config") {
+                    resOut = await invokeHandler(authConfigHandler, { method: "GET", authToken: null });
                 } else {
-                    resOut = await invokeHandler(healthHandler, { method: "GET" });
+                    resOut = await invokeHandler(healthHandler, { method: "GET", authToken: null });
                 }
                 return new Response(resOut.text, {
                     status: resOut.status,
                     headers: { "Content-Type": "application/json", ...resOut.headers }
                 });
+            },
+            supabase: {
+                createClient: () => ({
+                    auth: {
+                        onAuthStateChange(cb) {
+                            mockAuthListener = cb;
+                            return { data: { subscription: { unsubscribe() { mockAuthListener = null; } } } };
+                        },
+                        async getSession() {
+                            return { data: { session: mockClientSession }, error: null };
+                        },
+                        async signUp({ email }) {
+                            const user = { id: "new-user-1", email };
+                            if (mockSignUpNeedsConfirm) {
+                                return { data: { user, session: null }, error: null };
+                            }
+                            mockClientSession = { access_token: "signed-up-token", user };
+                            if (mockAuthListener) mockAuthListener("SIGNED_IN", mockClientSession);
+                            return { data: { user, session: mockClientSession }, error: null };
+                        },
+                        async signInWithPassword({ email }) {
+                            const isSecond = email === "user2@example.com";
+                            const user = { id: isSecond ? "user-456" : "user-123", email };
+                            const accessToken = isSecond ? "user2-test-token" : "valid-test-token";
+                            mockClientSession = { access_token: accessToken, user };
+                            if (mockAuthListener) mockAuthListener("SIGNED_IN", mockClientSession);
+                            return { data: { user, session: mockClientSession }, error: null };
+                        },
+                        async signOut() {
+                            mockClientSession = null;
+                            if (mockAuthListener) mockAuthListener("SIGNED_OUT", null);
+                            return { error: null };
+                        }
+                    }
+                })
             },
             localStorage: {
                 getItem: (k) => (k in lsStore ? lsStore[k] : null),
@@ -986,6 +1341,28 @@ async function runTests() {
         }
 
         const DT = sandbox.DietTracker;
+        let lastObservedAuthState = null;
+        const initAuthState = await DT.services.auth.initAuth((state) => {
+            lastObservedAuthState = state;
+        });
+        assert.strictEqual(initAuthState.configured, true);
+        assert.strictEqual(initAuthState.user.email, "user@example.com");
+        assert.strictEqual(await DT.services.auth.getAccessToken(), "valid-test-token");
+
+        mockSignUpNeedsConfirm = true;
+        const confirmSignUpResult = await DT.services.auth.signUp("confirm@example.com", "secret123");
+        assert.strictEqual(confirmSignUpResult.needsEmailConfirmation, true);
+        assert.strictEqual(confirmSignUpResult.session, null);
+        mockSignUpNeedsConfirm = false;
+
+        await DT.services.auth.signOut();
+        assert.strictEqual(await DT.services.auth.getAccessToken(), "");
+        assert.strictEqual(lastObservedAuthState.user, null);
+
+        await DT.services.auth.signIn("user@example.com", "secret123");
+        assert.strictEqual(await DT.services.auth.getAccessToken(), "valid-test-token");
+        assert.strictEqual(lastObservedAuthState.user.email, "user@example.com");
+
         const feProfile = {
             age: 26,
             weight: 72,
@@ -1002,6 +1379,10 @@ async function runTests() {
             fePlan
         );
         assert.strictEqual(feCoach, "Macro Summary: Stay consistent with 135g protein.");
+        assert.deepStrictEqual(capturedFrontendAuthHeaders.slice(-2), [
+            { route: "/api/diet/generate", authorization: "Bearer valid-test-token" },
+            { route: "/api/coach/chat", authorization: "Bearer valid-test-token" }
+        ]);
 
         // Exhaust diet limit for IP 198.51.100.55 -> verify 429 error propagates status, code, & retryAfterSeconds
         for (let i = 0; i < 4; i++) {
@@ -1062,8 +1443,9 @@ async function runTests() {
         assert.ok(capturedProps.StatusBanner.message.includes("Diet plan generation limit reached"));
         assert.ok(capturedProps.StatusBanner.message.includes("try again"));
 
-        // (b) Ordinary HTTP 200 on App submit (fresh IP) -> saves generated plan, switches to "plan", NO fallback
+        // (b) Ordinary HTTP 200 on App submit (fresh user + IP) -> saves generated plan, switches to "plan", NO fallback
         appIp = "198.51.100.56";
+        await DT.services.auth.signIn("user2@example.com", "secret123");
         await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
         await new Promise((resolve) => setTimeout(resolve, 40));
         renderApp();
@@ -1155,6 +1537,74 @@ async function runTests() {
         assert.strictEqual(capturedProps.Header.activeTab, "plan");
         clearTimeout(hookRefs[1]?.current);
         testPass("End-to-end 502 GEMINI_UPSTREAM_ERROR (Gemini 401) triggers & saves local fallback");
+
+        // (f) Frontend NEVER triggers local fallback for 401 UNAUTHORIZED or 503 AUTH_UNAVAILABLE (diet & coach)
+        let coachFallbackCount = 0;
+        const originalCoachFallback = DT.services.coach.generateSmartCoachReply;
+        DT.services.coach.generateSmartCoachReply = (question, plan) => {
+            coachFallbackCount += 1;
+            return originalCoachFallback(question, plan);
+        };
+
+        // Case f1: Signed out -> 401 UNAUTHORIZED on Diet Generation & AI Coach
+        await DT.services.auth.signOut();
+        renderApp();
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        const fallbackBefore401 = fallbackCallCount;
+        const savedBefore401 = lsStore.ai_diet_plans;
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, fallbackBefore401);
+        assert.strictEqual(lsStore.ai_diet_plans, savedBefore401);
+        assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
+        assert.strictEqual(capturedProps.AuthModal.isOpen, true);
+        assert.ok(capturedProps.StatusBanner.message.includes("sign in"));
+
+        capturedProps.AuthModal.onClose();
+        capturedProps.Header.onSelectTab("chat");
+        renderApp();
+        await capturedProps.CoachChatView.onQuickPromptClick("Explain my macros");
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(coachFallbackCount, 0);
+        assert.strictEqual(capturedProps.CoachChatView.isChatThinking, false);
+        assert.strictEqual(capturedProps.AuthModal.isOpen, true);
+        assert.ok(capturedProps.StatusBanner.message.includes("sign in"));
+
+        // Case f2: Signed in but Supabase Auth unavailable (503 AUTH_UNAVAILABLE) -> NO fallback on diet or coach
+        await DT.services.auth.signIn("user@example.com", "secret123");
+        setAuthVerifierForTesting(null);
+        delete process.env.SUPABASE_URL;
+        delete process.env.SUPABASE_PUBLISHABLE_KEY;
+        resetAuthVerifier();
+
+        capturedProps.AuthModal.onClose();
+        capturedProps.Header.onSelectTab("generator");
+        renderApp();
+        const fallbackBeforeAuth503 = fallbackCallCount;
+        const savedBeforeAuth503 = lsStore.ai_diet_plans;
+        await capturedProps.DietGeneratorForm.onSubmit({ preventDefault() { } });
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(fallbackCallCount, fallbackBeforeAuth503);
+        assert.strictEqual(lsStore.ai_diet_plans, savedBeforeAuth503);
+        assert.strictEqual(capturedProps.DietGeneratorForm.isGenerating, false);
+        assert.ok(capturedProps.StatusBanner.message.includes("Authentication service is temporarily unavailable"));
+
+        capturedProps.Header.onSelectTab("chat");
+        renderApp();
+        await capturedProps.CoachChatView.onQuickPromptClick("What are my macros?");
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        renderApp();
+        assert.strictEqual(coachFallbackCount, 0);
+        assert.strictEqual(capturedProps.CoachChatView.isChatThinking, false);
+        assert.ok(capturedProps.StatusBanner.message.includes("Authentication service is temporarily unavailable"));
+        clearTimeout(hookRefs[1]?.current);
+        DT.services.coach.generateSmartCoachReply = originalCoachFallback;
+        setAuthVerifierForTesting(createMockAuthVerifier());
+        testPass("Frontend blocks local fallback on 401 UNAUTHORIZED & 503 AUTH_UNAVAILABLE for diet & coach");
 
         // ------------------------------------------------------------
         // 10. Phase 2.2: Local Timezone Date Formatting & View Rendering
@@ -1252,6 +1702,7 @@ async function runTests() {
         global.fetch = mockGeminiFetch;
         process.env.GEMINI_API_KEY = "test-phase2-secret-never-expose";
         setRateLimitersForTesting(createInMemoryMockLimiters());
+        setAuthVerifierForTesting(createMockAuthVerifier());
         const coachWithTzPlan = await invokeHandler(coachHandler, {
             method: "POST",
             parsedBody: {
@@ -1267,6 +1718,7 @@ async function runTests() {
     } finally {
         global.fetch = originalFetch;
         resetRateLimiters();
+        resetAuthVerifier();
         for (const [key, val] of Object.entries(savedEnv)) {
             if (val === undefined) {
                 delete process.env[key];

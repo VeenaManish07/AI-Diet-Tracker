@@ -148,9 +148,17 @@
     }
 
     async function askCoachWithGemini(updatedHistory, currentPlan) {
+        const headers = { "Content-Type": "application/json" };
+        const accessToken = DietTracker.services?.auth
+            ? await DietTracker.services.auth.getAccessToken()
+            : "";
+        if (accessToken) {
+            headers.Authorization = `Bearer ${accessToken}`;
+        }
+
         const response = await fetch(API_ENDPOINTS.COACH_CHAT, {
             method: "POST",
-            headers: { "Content-Type": "application/json" },
+            headers,
             body: JSON.stringify({
                 history: updatedHistory,
                 currentPlan: currentPlan || null
@@ -158,6 +166,34 @@
         });
 
         if (!response.ok) {
+            let errorMessage =
+                response.status === 401
+                    ? "Authentication required. Please sign in to continue."
+                    : `API HTTP Error: ${response.status}`;
+            let errorCode = response.status === 401 ? "UNAUTHORIZED" : null;
+            try {
+                const errPayload = await response.json();
+                if (errPayload?.error?.message) {
+                    errorMessage = errPayload.error.message;
+                }
+                if (errPayload?.error?.code) {
+                    errorCode = errPayload.error.code;
+                }
+            } catch {
+                // Ignore non-JSON error body
+            }
+            if (
+                response.status === 401 ||
+                errorCode === "UNAUTHORIZED" ||
+                errorCode === "AUTH_UNAVAILABLE"
+            ) {
+                const error = new Error(errorMessage);
+                error.status = response.status;
+                if (errorCode) {
+                    error.code = errorCode;
+                }
+                throw error;
+            }
             return null;
         }
 

@@ -5,6 +5,7 @@ const {
     sendJson,
     sendError
 } = require("../_lib/http");
+const { requireAuth } = require("../_lib/auth");
 const { validateCoachRequest } = require("../_lib/validation");
 const { enforceRateLimit } = require("../_lib/rateLimit");
 const { askNutritionCoach, GeminiServiceError } = require("../_lib/geminiService");
@@ -15,6 +16,11 @@ module.exports = async function handler(req, res) {
     }
 
     if (!enforceJsonContentType(req, res)) {
+        return;
+    }
+
+    const user = await requireAuth(req, res);
+    if (!user) {
         return;
     }
 
@@ -32,7 +38,7 @@ module.exports = async function handler(req, res) {
         return;
     }
 
-    if (!(await enforceRateLimit(req, res, "coach"))) {
+    if (!(await enforceRateLimit(req, res, "coach", { userId: user.id }))) {
         return;
     }
 
