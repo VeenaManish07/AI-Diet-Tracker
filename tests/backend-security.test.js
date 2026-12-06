@@ -141,7 +141,8 @@ async function runTests() {
         UPSTASH_REDIS_REST_TOKEN: process.env.UPSTASH_REDIS_REST_TOKEN,
         KV_REST_API_URL: process.env.KV_REST_API_URL,
         KV_REST_API_TOKEN: process.env.KV_REST_API_TOKEN,
-        VERCEL: process.env.VERCEL
+        VERCEL: process.env.VERCEL,
+        TZ: process.env.TZ
     };
     let passed = 0;
 
@@ -884,7 +885,7 @@ async function runTests() {
         setRateLimitersForTesting(createInMemoryMockLimiters());
         const html = fs.readFileSync(path.join(ROOT, "index.html"), "utf8");
         const scriptMatches = [...html.matchAll(/<script src="(src\/[^"]+)"><\/script>/g)].map((m) => m[1]);
-        assert.strictEqual(scriptMatches.length, 17);
+        assert.strictEqual(scriptMatches.length, 18);
 
         const lsStore = {};
         let hookIdx = 0;
@@ -1154,6 +1155,113 @@ async function runTests() {
         assert.strictEqual(capturedProps.Header.activeTab, "plan");
         clearTimeout(hookRefs[1]?.current);
         testPass("End-to-end 502 GEMINI_UPSTREAM_ERROR (Gemini 401) triggers & saves local fallback");
+
+        // ------------------------------------------------------------
+        // 10. Phase 2.2: Local Timezone Date Formatting & View Rendering
+        // ------------------------------------------------------------
+        process.env.TZ = "Asia/Kolkata";
+        const { formatPlanDisplayDate } = DT.utils.date;
+        const exampleUtcMs = Date.UTC(2026, 11, 6, 9, 20, 0); // Dec 6, 2026, 09:20 UTC -> 02:50 PM IST
+
+        // Epoch-based backend plan (server pre-formatted UTC string ignored in favor of plan_<epoch>)
+        const utcBackendPlan = {
+            ...validFullPlan,
+            id: `plan_${exampleUtcMs}`,
+            date: "Dec 6, 2026, 09:20 AM"
+        };
+        assert.strictEqual(formatPlanDisplayDate(utcBackendPlan), "Dec 6, 2026, 02:50 PM");
+
+        // Epoch-based fallback plan timestamp
+        const originalDateNow = Date.now;
+        Date.now = () => exampleUtcMs;
+        let fallbackDatedPlan;
+        try {
+            fallbackDatedPlan = DT.services.dietPlan.generateFallbackPlan(feProfile);
+        } finally {
+            Date.now = originalDateNow;
+        }
+        assert.strictEqual(fallbackDatedPlan.id, `plan_${exampleUtcMs}`);
+        assert.strictEqual(formatPlanDisplayDate(fallbackDatedPlan), "Dec 6, 2026, 02:50 PM");
+
+        // ISO-8601 UTC and explicit offset timestamps
+        assert.strictEqual(
+            formatPlanDisplayDate({ id: "custom_utc", date: "2026-12-06T09:20:00.000Z" }),
+            "Dec 6, 2026, 02:50 PM"
+        );
+        assert.strictEqual(
+            formatPlanDisplayDate({ id: "custom_offset_zero", date: "2026-12-06T09:20:00+00:00" }),
+            "Dec 6, 2026, 02:50 PM"
+        );
+        assert.strictEqual(
+            formatPlanDisplayDate({ id: "custom_offset_est", date: "2026-12-06T04:20:00-05:00" }),
+            "Dec 6, 2026, 02:50 PM"
+        );
+
+        // Legacy custom IDs with legacy date strings remain unchanged
+        assert.strictEqual(
+            formatPlanDisplayDate({ id: "legacy_plan_1", date: "Nov 30, 2026, 12:00 PM" }),
+            "Nov 30, 2026, 12:00 PM"
+        );
+
+        // Missing or invalid timestamps never produce "Invalid Date"
+        const invalidTimestampInputs = [
+            null,
+            undefined,
+            {},
+            { id: "plan_abc" },
+            { id: "plan_99999999999999999999" },
+            { id: "custom_bad", date: null },
+            { id: "custom_bad", date: "   " },
+            { id: "custom_bad", date: "Invalid Date" },
+            { id: "custom_bad_iso", date: "2026-99-99T00:00:00Z" }
+        ];
+        for (const badPlan of invalidTimestampInputs) {
+            const outDate = formatPlanDisplayDate(badPlan);
+            assert.strictEqual(outDate, "");
+            assert.ok(!String(outDate).includes("Invalid Date"));
+        }
+
+        // Verify DietPlanView and PlanHistoryView both render using formatPlanDisplayDate
+        const collectText = (node) => {
+            if (node === null || node === undefined || typeof node === "boolean") return "";
+            if (typeof node === "string" || typeof node === "number") return String(node);
+            if (Array.isArray(node)) return node.map(collectText).join(" ");
+            if (node.$$el) return node.$$el.slice(2).map(collectText).join(" ");
+            return "";
+        };
+
+        const renderedPlanTree = DT.components.DietPlanView({
+            currentPlan: utcBackendPlan,
+            onNavigate: () => { }
+        });
+        const planViewText = collectText(renderedPlanTree);
+        assert.ok(planViewText.includes("Generated on Dec 6, 2026, 02:50 PM"));
+        assert.ok(!planViewText.includes("09:20 AM"));
+
+        const renderedHistoryTree = DT.components.PlanHistoryView({
+            savedPlans: [utcBackendPlan],
+            currentPlan: utcBackendPlan,
+            onSelectPlan: () => { },
+            onDeletePlan: () => { }
+        });
+        const historyViewText = collectText(renderedHistoryTree);
+        assert.ok(historyViewText.includes("Vegetarian, Nut-free • Dec 6, 2026, 02:50 PM"));
+        assert.ok(!historyViewText.includes("09:20 AM"));
+
+        // Verify AI Coach currentPlan validation remains compatible
+        global.fetch = mockGeminiFetch;
+        process.env.GEMINI_API_KEY = "test-phase2-secret-never-expose";
+        setRateLimitersForTesting(createInMemoryMockLimiters());
+        const coachWithTzPlan = await invokeHandler(coachHandler, {
+            method: "POST",
+            parsedBody: {
+                history: [{ sender: "user", text: "Explain my macros" }],
+                currentPlan: utcBackendPlan
+            },
+            remoteAddress: "198.51.100.88"
+        });
+        assert.strictEqual(coachWithTzPlan.status, 200);
+        testPass("Phase 2.2 timezone helper formats UTC/ISO/legacy dates in local TZ and views/coach stay compatible");
 
         console.log(`\nALL ${passed} TESTS PASSED`);
     } finally {

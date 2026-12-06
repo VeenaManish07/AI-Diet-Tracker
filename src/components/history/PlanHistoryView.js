@@ -3,6 +3,7 @@
     const e = React.createElement;
     const DietTracker = (global.DietTracker = global.DietTracker || {});
     const { Icon } = DietTracker.components;
+    const { formatPlanDisplayDate } = DietTracker.utils.date;
 
     function PlanHistoryView({ savedPlans, currentPlan, onSelectPlan, onDeletePlan }) {
         return e(
@@ -15,8 +16,9 @@
                       { className: "glass-card rounded-2xl p-8 text-center text-slate-500 text-sm" },
                       "No saved plans yet."
                   )
-                : savedPlans.map((plan) =>
-                      e(
+                : savedPlans.map((plan) => {
+                      const displayDate = formatPlanDisplayDate(plan);
+                      return e(
                           "div",
                           {
                               key: plan.id,
@@ -38,7 +40,9 @@
                               e(
                                   "p",
                                   { className: "text-xs text-slate-500 mt-1" },
-                                  `${plan.profile.dietaryRestrictions || "Standard"} • ${plan.date}`
+                                  displayDate
+                                      ? `${plan.profile.dietaryRestrictions || "Standard"} • ${displayDate}`
+                                      : plan.profile.dietaryRestrictions || "Standard"
                               )
                           ),
                           e(
@@ -50,8 +54,8 @@
                               },
                               e(Icon, { name: "trash-2", size: 18 })
                           )
-                      )
-                  )
+                      );
+                  })
         );
     }
 

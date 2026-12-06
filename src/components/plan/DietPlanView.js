@@ -3,6 +3,7 @@
     const e = React.createElement;
     const DietTracker = (global.DietTracker = global.DietTracker || {});
     const { Icon } = DietTracker.components;
+    const { formatPlanDisplayDate } = DietTracker.utils.date;
 
     function DietPlanView({ currentPlan, onNavigate }) {
         if (!currentPlan) {
@@ -25,6 +26,8 @@
                 )
             );
         }
+
+        const displayDate = formatPlanDisplayDate(currentPlan);
 
         const macroCards = [
             {
@@ -90,7 +93,8 @@
                             { className: "text-2xl sm:text-3xl font-extrabold text-slate-900" },
                             "Your Daily Nutrition Breakdown"
                         ),
-                        e("p", { className: "text-xs text-slate-500 mt-1" }, `Generated on ${currentPlan.date}`)
+                        displayDate &&
+                            e("p", { className: "text-xs text-slate-500 mt-1" }, `Generated on ${displayDate}`)
                     ),
                     e(
                         "div",
